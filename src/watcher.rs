@@ -8,8 +8,8 @@ use image::{ImageFormat, RgbImage};
 use sha2::{Digest, Sha256};
 
 use crate::clipboard::{
-    encode_png_bytes, get_clipboard_sequence, play_notify_beep, read_clipboard_image,
-    trim_process_memory, write_clipboard_image_with_options, HotkeyStatus,
+    encode_png_bytes, get_clipboard_sequence, play_notify_beep, read_clipboard_image_with_png,
+    trim_process_memory, write_clipboard_image_with_png, HotkeyStatus,
 };
 use crate::config::{save_config, AppConfig};
 use crate::detector::{
@@ -402,7 +402,8 @@ impl AppState {
             .context("Failed to decode cached PNG for undo toggle")?
             .to_rgb8();
 
-        let new_seq = write_clipboard_image_with_options(&target_img, exclude_hist)?;
+        let (new_seq, _) =
+            write_clipboard_image_with_png(&target_img, Some(&target_png), exclude_hist)?;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.last_seq = Some(new_seq);
@@ -434,8 +435,8 @@ impl AppState {
             (inner.config.clone(), inner.verified_model.clone())
         };
 
-        let img = match read_clipboard_image() {
-            Ok(Some(img)) => img,
+        let (img, raw_png) = match read_clipboard_image_with_png() {
+            Ok(Some(v)) => v,
             Ok(None) => return WatchOutcome::Ignored,
             Err(err) => {
                 let mut inner = self.inner.lock().unwrap();
@@ -462,21 +463,26 @@ impl AppState {
         }
 
         // Decouple image memory from ONNX activation peak:
-        // 1. Compact-encode original PNG + build 960x960 letterbox tensor
+        // 1. Build 960x960 letterbox tensor + reuse raw clipboard PNG if already present
         // 2. Drop full-resolution RGB `img` BEFORE `session.run()` executes!
         let target_imgsz = self
             .model_entry(&cfg.selected_model)
             .map(|m| m.imgsz)
             .unwrap_or(960);
         let lb = letterbox(&img, target_imgsz);
-        let original_png = encode_png_bytes(&img).unwrap_or_default();
+        let original_png =
+            raw_png.unwrap_or_else(|| encode_png_bytes(&img).unwrap_or_default());
         drop(img);
 
         let opts = DetectOptions {
             conf_thresh: cfg.conf_thresh,
             iou_thresh: 0.45,
             categories: Some(cfg.enabled_category_set()),
-            class_thresholds: None,
+            class_thresholds: if cfg.class_thresholds.is_empty() {
+                None
+            } else {
+                Some(cfg.class_thresholds.clone())
+            },
             merge_strips: cfg.merge_strips,
         };
 
@@ -554,9 +560,8 @@ impl AppState {
             inner.seen_hashes.remember(redacted_fp.clone());
         }
 
-        match write_clipboard_image_with_options(&img, false) {
-            Ok(new_seq) => {
-                let redacted_png = encode_png_bytes(&img).unwrap_or_default();
+        match write_clipboard_image_with_png(&img, None, false) {
+            Ok((new_seq, redacted_png)) => {
                 drop(img);
                 {
                     let mut inner = self.inner.lock().unwrap();
@@ -621,10 +626,16 @@ mod tests {
     #[test]
     fn test_pause_resume_and_config_sanitization() {
         let manifest = crate::manifest::load_manifest().unwrap();
+        let mut dirty_class_thresholds = std::collections::HashMap::new();
+        dirty_class_thresholds.insert("browser_tabs".to_string(), 0.38);
+        dirty_class_thresholds.insert("chat_sidebar".to_string(), 0.99);
+        dirty_class_thresholds.insert("unknown_class".to_string(), 0.40);
+
         let dirty_cfg = AppConfig {
             strength: 999,
             pad: 100,
             conf_thresh: 0.01,
+            class_thresholds: dirty_class_thresholds,
             min_size: 2,
             categories: vec!["chat_sidebar".to_string(), "invalid_cat".to_string()],
             selected_model: " ".to_string(),
@@ -634,6 +645,9 @@ mod tests {
         assert_eq!(clean.strength, 40);
         assert_eq!(clean.pad, 24);
         assert!((clean.conf_thresh - 0.15).abs() < 1e-6);
+        assert_eq!(clean.class_thresholds.len(), 2);
+        assert!((clean.class_thresholds["browser_tabs"] - 0.38).abs() < 1e-6);
+        assert!((clean.class_thresholds["chat_sidebar"] - 0.90).abs() < 1e-6);
         assert_eq!(clean.min_size, 16);
         assert_eq!(clean.categories, vec!["chat_sidebar".to_string()]);
         assert_eq!(clean.selected_model, "v6_n");

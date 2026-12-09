@@ -16,6 +16,7 @@ use ui_privacy_redact_desktop::config::{app_data_dir, load_config};
 use ui_privacy_redact_desktop::detector::RedactionMode;
 use ui_privacy_redact_desktop::hotkeys::{parse_hotkey, show_hotkey_dialog};
 use ui_privacy_redact_desktop::manifest::{download_and_verify_model, load_manifest};
+use ui_privacy_redact_desktop::toast::ToastWindow;
 use ui_privacy_redact_desktop::tray::TrayController;
 use ui_privacy_redact_desktop::watcher::{AppState, WatchOutcome};
 
@@ -164,6 +165,13 @@ fn main() {
                         "[ui-privacy-redact] {}",
                         if paused { "Paused" } else { "Resumed" }
                     );
+                    if worker_state.config().show_toast {
+                        notifier.request_toast(if paused {
+                            "已暂停自动打码"
+                        } else {
+                            "已恢复自动打码"
+                        });
+                    }
                     notifier.request_tray_refresh();
                 }
                 AppEvent::HotkeyRestore {
@@ -180,6 +188,19 @@ fn main() {
                                 "Re-applied redaction -> redacted screenshot on clipboard."
                             }
                         );
+                        let cfg = worker_state.config();
+                        if cfg.show_toast {
+                            let msg = if showing_original {
+                                if cfg.hotkey_undo.is_empty() {
+                                    "已还原原图".to_string()
+                                } else {
+                                    format!("已还原原图 · 再按 {} 恢复打码", cfg.hotkey_undo)
+                                }
+                            } else {
+                                "已恢复打码".to_string()
+                            };
+                            notifier.request_toast(msg);
+                        }
                         notifier.request_tray_refresh();
                     }
                 }
@@ -191,6 +212,15 @@ fn main() {
                         println!(
                             "[ui-privacy-redact] Redacted {count} region(s) in {inference_ms:.1} ms."
                         );
+                        let cfg = worker_state.config();
+                        if cfg.show_toast {
+                            let msg = if cfg.hotkey_undo.is_empty() {
+                                format!("已自动打码 {count} 处")
+                            } else {
+                                format!("已自动打码 {count} 处 · {} 撤回", cfg.hotkey_undo)
+                            };
+                            notifier.request_toast(msg);
+                        }
                         notifier.request_tray_refresh();
                     }
                     WatchOutcome::Clean { woke_detector } => {
@@ -206,7 +236,15 @@ fn main() {
                 },
                 AppEvent::Menu(id) => match id.as_str() {
                     "undo_redact" => {
-                        if let Ok(Some(_)) = worker_state.toggle_last_redaction(false) {
+                        if let Ok(Some(showing_original)) = worker_state.toggle_last_redaction(false) {
+                            let cfg = worker_state.config();
+                            if cfg.show_toast {
+                                notifier.request_toast(if showing_original {
+                                    "已还原原图"
+                                } else {
+                                    "已恢复打码"
+                                });
+                            }
                             notifier.request_tray_refresh();
                         }
                     }
@@ -253,6 +291,10 @@ fn main() {
                         let _ = worker_state.mutate_config(|c| {
                             c.exclude_clipboard_history = !c.exclude_clipboard_history
                         });
+                        notifier.request_tray_refresh();
+                    }
+                    "toggle_toast" => {
+                        let _ = worker_state.mutate_config(|c| c.show_toast = !c.show_toast);
                         notifier.request_tray_refresh();
                     }
                     "toggle_beep" => {
@@ -345,6 +387,8 @@ fn main() {
         })
         .expect("Failed to spawn worker thread");
 
+    let mut toast = ToastWindow::new();
+
     msg_win.run_loop(
         || {
             tray.refresh(&state.snapshot());
@@ -401,8 +445,12 @@ fn main() {
                 state.set_hotkeys(st);
             }
         },
+        |msg| {
+            toast.show(&msg);
+        },
     );
 
+    drop(toast);
     drop(tray);
     drop(tx);
     let _ = worker_join.join();

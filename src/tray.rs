@@ -251,6 +251,13 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         snap.config.exclude_clipboard_history,
         None,
     );
+    let toast_item = CheckMenuItem::with_id(
+        "toggle_toast",
+        "打码后右下角轻提示",
+        true,
+        snap.config.show_toast,
+        None,
+    );
     let beep_item = CheckMenuItem::with_id(
         "toggle_beep",
         "打码完成提示音",
@@ -270,6 +277,7 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         &dml_item,
         &idle_item,
         &hist_item,
+        &toast_item,
         &beep_item,
         &autostart_item,
         &PredefinedMenuItem::separator(),

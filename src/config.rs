@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -15,12 +15,17 @@ pub struct AppConfig {
     pub strength: u32,
     pub pad: u32,
     pub conf_thresh: f32,
+    /// Optional per-class confidence threshold overrides (e.g. `{"browser_tabs": 0.38}`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub class_thresholds: HashMap<String, f32>,
     pub merge_strips: bool,
     pub min_size: u32,
     pub categories: Vec<String>,
     pub selected_model: String,
     pub use_directml: bool,
     pub beep_on_redact: bool,
+    /// Show a brief non-activating bottom-right native pill toast after auto-redaction or undo.
+    pub show_toast: bool,
     pub autostart: bool,
     pub hotkey_undo: String,
     pub hotkey_pause: String,
@@ -38,6 +43,7 @@ impl Default for AppConfig {
             strength: 16,
             pad: 4,
             conf_thresh: 0.50,
+            class_thresholds: HashMap::new(),
             merge_strips: true,
             min_size: 120,
             categories: PRIVACY_CLASSES
@@ -47,6 +53,7 @@ impl Default for AppConfig {
             selected_model: "v6_n".to_string(),
             use_directml: false,
             beep_on_redact: false,
+            show_toast: true,
             autostart: false,
             hotkey_undo: DEFAULT_HOTKEY_UNDO.to_string(),
             hotkey_pause: DEFAULT_HOTKEY_PAUSE.to_string(),
@@ -64,6 +71,14 @@ impl AppConfig {
         self.min_size = self.min_size.clamp(16, 2000);
         let valid: HashSet<&str> = PRIVACY_CLASSES.iter().map(|(_, n, _)| *n).collect();
         self.categories.retain(|c| valid.contains(c.as_str()));
+        self.class_thresholds.retain(|k, v| {
+            if valid.contains(k.as_str()) && v.is_finite() {
+                *v = v.clamp(0.15, 0.90);
+                true
+            } else {
+                false
+            }
+        });
         if self.selected_model.trim().is_empty() {
             self.selected_model = "v6_n".to_string();
         }
