@@ -1,0 +1,122 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::detector::{RedactionMode, PRIVACY_CLASSES};
+use crate::hotkeys::{parse_hotkey, DEFAULT_HOTKEY_PAUSE, DEFAULT_HOTKEY_UNDO};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub mode: RedactionMode,
+    pub strength: u32,
+    pub pad: u32,
+    pub conf_thresh: f32,
+    pub merge_strips: bool,
+    pub min_size: u32,
+    pub categories: Vec<String>,
+    pub selected_model: String,
+    pub use_directml: bool,
+    pub beep_on_redact: bool,
+    pub autostart: bool,
+    pub hotkey_undo: String,
+    pub hotkey_pause: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            mode: RedactionMode::Blur,
+            strength: 16,
+            pad: 4,
+            conf_thresh: 0.50,
+            merge_strips: true,
+            min_size: 120,
+            categories: PRIVACY_CLASSES
+                .iter()
+                .map(|(_, name, _)| (*name).to_string())
+                .collect(),
+            selected_model: "v6_s".to_string(),
+            use_directml: true,
+            beep_on_redact: false,
+            autostart: false,
+            hotkey_undo: DEFAULT_HOTKEY_UNDO.to_string(),
+            hotkey_pause: DEFAULT_HOTKEY_PAUSE.to_string(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.strength = self.strength.clamp(4, 40);
+        self.pad = self.pad.clamp(0, 24);
+        self.conf_thresh = self.conf_thresh.clamp(0.15, 0.90);
+        self.min_size = self.min_size.clamp(16, 2000);
+        let valid: HashSet<&str> = PRIVACY_CLASSES.iter().map(|(_, n, _)| *n).collect();
+        self.categories.retain(|c| valid.contains(c.as_str()));
+        if self.selected_model.trim().is_empty() {
+            self.selected_model = "v6_s".to_string();
+        }
+        self.hotkey_undo = match parse_hotkey(&self.hotkey_undo) {
+            Ok(Some(hk)) => hk.to_canonical_string(),
+            Ok(None) => String::new(),
+            Err(_) => DEFAULT_HOTKEY_UNDO.to_string(),
+        };
+        self.hotkey_pause = match parse_hotkey(&self.hotkey_pause) {
+            Ok(Some(hk)) => hk.to_canonical_string(),
+            Ok(None) => String::new(),
+            Err(_) => DEFAULT_HOTKEY_PAUSE.to_string(),
+        };
+        self
+    }
+
+    pub fn enabled_category_set(&self) -> HashSet<String> {
+        self.categories.iter().cloned().collect()
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("ui-privacy-redact-desktop");
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("ui-privacy-redact-desktop");
+    }
+    PathBuf::from("ui-privacy-redact-desktop-data")
+}
+
+pub fn config_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+pub fn load_config() -> AppConfig {
+    let path = config_path();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return AppConfig::default();
+    };
+    serde_json::from_str::<AppConfig>(&text)
+        .map(AppConfig::sanitized)
+        .unwrap_or_default()
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json)?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}

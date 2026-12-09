@@ -1,0 +1,765 @@
+use std::io::Cursor;
+
+use anyhow::{anyhow, Context, Result};
+use image::{ImageFormat, RgbImage};
+
+use crate::hotkeys::{is_passthrough_editing_shortcut, HotkeySpec};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HotkeyStatus {
+    pub pause: bool,
+    pub restore: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    ClipboardUpdate { seq: u32 },
+    HotkeyPause,
+    HotkeyRestore { require_active_clipboard: bool },
+    Menu(String),
+}
+
+/// Encode RGB image as Win32 `CF_DIB` payload (BMP without 14-byte `BITMAPFILEHEADER`).
+pub fn encode_dib_bytes(img: &RgbImage) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Bmp)
+        .context("Failed to encode BMP for CF_DIB")?;
+    let raw = buf.into_inner();
+    if raw.len() <= 14 || &raw[0..2] != b"BM" {
+        return Err(anyhow!("Invalid BMP header generated"));
+    }
+    Ok(raw[14..].to_vec())
+}
+
+/// Wrap raw Win32 `CF_DIB` bytes with a valid 14-byte `BITMAPFILEHEADER`.
+pub fn dib_to_bmp_bytes(dib: &[u8]) -> Result<Vec<u8>> {
+    if dib.len() < 40 {
+        return Err(anyhow!("CF_DIB payload too short ({} bytes)", dib.len()));
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if bi_size < 40 || (bi_size as usize) > dib.len() {
+        return Err(anyhow!("Unsupported DIB header size: {bi_size}"));
+    }
+    let bi_bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let bi_compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let bi_clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+
+    let extra_bytes: u32 = if bi_size == 40 && bi_compression == 3 {
+        12
+    } else if bi_size == 40 && bi_compression == 6 {
+        16
+    } else if bi_bit_count <= 8 {
+        let palette_entries = if bi_clr_used > 0 {
+            bi_clr_used
+        } else {
+            1u32 << bi_bit_count
+        };
+        palette_entries * 4
+    } else if bi_clr_used > 0 {
+        bi_clr_used * 4
+    } else {
+        0
+    };
+
+    let pixel_offset = 14u32.saturating_add(bi_size).saturating_add(extra_bytes);
+    let file_size = 14u32.saturating_add(dib.len() as u32);
+
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Ok(bmp)
+}
+
+pub fn encode_png_bytes(img: &RgbImage) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Png)
+        .context("Failed to encode PNG")?;
+    Ok(buf.into_inner())
+}
+
+pub fn decode_dib_image(dib: &[u8]) -> Result<RgbImage> {
+    let bmp = dib_to_bmp_bytes(dib)?;
+    let dyn_img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp)
+        .context("Failed to decode CF_DIB BMP payload")?;
+    Ok(dyn_img.to_rgb8())
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
+        LRESULT, WPARAM,
+    };
+    use windows_sys::Win32::System::DataExchange::{
+        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
+        VK_RWIN, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, MB_OK, MSG,
+        WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    };
+
+    const CF_DIB: u32 = 8;
+    const OPEN_RETRIES: usize = 12;
+    const RETRY_DELAY_MS: u64 = 25;
+
+    const HOTKEY_ID_PAUSE: i32 = 1;
+    const HOTKEY_ID_RESTORE: i32 = 2;
+
+    const WM_APP_REFRESH_TRAY: u32 = WM_APP + 1;
+    const WM_APP_OPEN_HOTKEYS: u32 = WM_APP + 2;
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Process-wide Windows named mutex preventing duplicate tray instances.
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl SingleInstanceGuard {
+        pub fn acquire(name: &str) -> Result<Option<Self>> {
+            let wname = wide_null(name);
+            let handle = unsafe { CreateMutexW(null(), 1, wname.as_ptr()) };
+            if handle.is_null() {
+                return Err(anyhow!("CreateMutexW failed"));
+            }
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    fn png_format_id() -> u32 {
+        static CF_PNG: OnceLock<u32> = OnceLock::new();
+        *CF_PNG.get_or_init(|| {
+            let name = wide_null("PNG");
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        })
+    }
+
+    struct ClipboardLock;
+
+    impl ClipboardLock {
+        fn open_with_retry() -> Result<Self> {
+            for attempt in 0..OPEN_RETRIES {
+                if unsafe { OpenClipboard(null_mut()) } != 0 {
+                    return Ok(Self);
+                }
+                if attempt + 1 < OPEN_RETRIES {
+                    thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
+                }
+            }
+            Err(anyhow!("Win32 OpenClipboard failed after retries"))
+        }
+    }
+
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    pub fn get_clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub fn play_notify_beep() {
+        unsafe {
+            MessageBeep(MB_OK);
+        }
+    }
+
+    /// Directly read `PNG` or `CF_DIB` via Win32 API, avoiding `CF_HDROP` shadowing.
+    pub fn read_clipboard_image() -> Result<Option<RgbImage>> {
+        let cf_png = png_format_id();
+        let has_png = cf_png != 0 && unsafe { IsClipboardFormatAvailable(cf_png) } != 0;
+        let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) } != 0;
+        if !has_png && !has_dib {
+            return Ok(None);
+        }
+
+        enum RawPayload {
+            Png(Vec<u8>),
+            Dib(Vec<u8>),
+        }
+
+        let payload = {
+            let _lock = ClipboardLock::open_with_retry()?;
+            let mut found = None;
+
+            let candidates: &[(u32, bool)] = &[(cf_png, true), (CF_DIB, false)];
+            for &(fmt, is_png) in candidates {
+                if fmt == 0 || unsafe { IsClipboardFormatAvailable(fmt) } == 0 {
+                    continue;
+                }
+                let hmem = unsafe { GetClipboardData(fmt) };
+                if hmem.is_null() {
+                    continue;
+                }
+                let size = unsafe { GlobalSize(hmem) };
+                if size == 0 {
+                    continue;
+                }
+                let ptr = unsafe { GlobalLock(hmem) };
+                if ptr.is_null() {
+                    continue;
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, size).to_vec() };
+                unsafe {
+                    GlobalUnlock(hmem);
+                }
+                found = Some(if is_png {
+                    RawPayload::Png(bytes)
+                } else {
+                    RawPayload::Dib(bytes)
+                });
+                break;
+            }
+            found
+        };
+
+        match payload {
+            None => Ok(None),
+            Some(RawPayload::Png(bytes)) => {
+                let img = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                    .context("Failed to decode clipboard PNG")?;
+                Ok(Some(img.to_rgb8()))
+            }
+            Some(RawPayload::Dib(bytes)) => Ok(Some(decode_dib_image(&bytes)?)),
+        }
+    }
+
+    fn alloc_global(payload: &[u8]) -> Result<*mut c_void> {
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, payload.len()) };
+        if hmem.is_null() {
+            return Err(anyhow!("Win32 GlobalAlloc failed"));
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err(anyhow!("Win32 GlobalLock failed"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr as *mut u8, payload.len());
+            GlobalUnlock(hmem);
+        }
+        Ok(hmem)
+    }
+
+    /// Write both `CF_DIB` and `PNG` atomically in one `OpenClipboard` / `EmptyClipboard` transaction.
+    pub fn write_clipboard_image(img: &RgbImage) -> Result<u32> {
+        let dib_bytes = encode_dib_bytes(img)?;
+        let png_bytes = encode_png_bytes(img)?;
+        let cf_png = png_format_id();
+
+        {
+            let _lock = ClipboardLock::open_with_retry()?;
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(anyhow!("Win32 EmptyClipboard failed"));
+            }
+
+            let h_dib = alloc_global(&dib_bytes)?;
+            if unsafe { SetClipboardData(CF_DIB, h_dib) }.is_null() {
+                unsafe {
+                    GlobalFree(h_dib);
+                }
+                return Err(anyhow!("Win32 SetClipboardData(CF_DIB) failed"));
+            }
+
+            if cf_png != 0 {
+                let h_png = alloc_global(&png_bytes)?;
+                if unsafe { SetClipboardData(cf_png, h_png) }.is_null() {
+                    unsafe {
+                        GlobalFree(h_png);
+                    }
+                    return Err(anyhow!("Win32 SetClipboardData(PNG) failed"));
+                }
+            }
+        }
+
+        Ok(get_clipboard_sequence())
+    }
+
+    static EVENT_TX: OnceLock<Arc<Mutex<Option<Sender<AppEvent>>>>> = OnceLock::new();
+    static PASSTHROUGH_UNDO: Mutex<Option<HotkeySpec>> = Mutex::new(None);
+    static PASSTHROUGH_PAUSE: Mutex<Option<HotkeySpec>> = Mutex::new(None);
+    static UNDO_HELD: AtomicBool = AtomicBool::new(false);
+    static PAUSE_HELD: AtomicBool = AtomicBool::new(false);
+    static LL_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    fn async_key_down(vk: u16) -> bool {
+        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+    }
+
+    fn modifiers_match(spec: HotkeySpec) -> bool {
+        let ctrl = async_key_down(VK_CONTROL);
+        let alt = async_key_down(VK_MENU);
+        let shift = async_key_down(VK_SHIFT);
+        let win = async_key_down(VK_LWIN) || async_key_down(VK_RWIN);
+        ctrl == spec.ctrl && alt == spec.alt && shift == spec.shift && win == spec.win
+    }
+
+    /// Non-swallowing pass-through low-level keyboard hook for standard shortcuts like `Ctrl+Z`.
+    /// Always calls `CallNextHookEx` so foreground applications never lose Undo/Copy/Paste.
+    unsafe extern "system" fn ll_keyboard_proc(
+        ncode: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if ncode >= 0 && lparam != 0 {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let vk = kb.vkCode;
+            let msg = wparam as u32;
+
+            if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                let is_mod = crate::hotkeys::is_modifier_vk(vk);
+                if let Ok(guard) = PASSTHROUGH_UNDO.try_lock() {
+                    if is_mod || guard.map(|s| s.vk == vk).unwrap_or(false) {
+                        UNDO_HELD.store(false, Ordering::SeqCst);
+                    }
+                }
+                if let Ok(guard) = PASSTHROUGH_PAUSE.try_lock() {
+                    if is_mod || guard.map(|s| s.vk == vk).unwrap_or(false) {
+                        PAUSE_HELD.store(false, Ordering::SeqCst);
+                    }
+                }
+            } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if let Ok(guard) = PASSTHROUGH_UNDO.try_lock() {
+                    if let Some(spec) = *guard {
+                        if vk == spec.vk && modifiers_match(spec) && !UNDO_HELD.swap(true, Ordering::SeqCst) {
+                            if let Some(slot) = EVENT_TX.get() {
+                                if let Ok(tx_guard) = slot.try_lock() {
+                                    if let Some(tx) = tx_guard.as_ref() {
+                                        let _ = tx.send(AppEvent::HotkeyRestore {
+                                            require_active_clipboard: true,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(guard) = PASSTHROUGH_PAUSE.try_lock() {
+                    if let Some(spec) = *guard {
+                        if vk == spec.vk && modifiers_match(spec) && !PAUSE_HELD.swap(true, Ordering::SeqCst) {
+                            if let Some(slot) = EVENT_TX.get() {
+                                if let Ok(tx_guard) = slot.try_lock() {
+                                    if let Some(tx) = tx_guard.as_ref() {
+                                        let _ = tx.send(AppEvent::HotkeyPause);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(null_mut(), ncode, wparam, lparam)
+    }
+
+    fn uninstall_ll_hook() {
+        let raw = LL_HOOK.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                UnhookWindowsHookEx(raw as HHOOK);
+            }
+        }
+        UNDO_HELD.store(false, Ordering::SeqCst);
+        PAUSE_HELD.store(false, Ordering::SeqCst);
+    }
+
+    fn ensure_ll_hook_installed() -> bool {
+        if LL_HOOK.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        unsafe {
+            let hmod = GetModuleHandleW(null());
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0);
+            if hook.is_null() {
+                false
+            } else {
+                LL_HOOK.store(hook as usize, Ordering::SeqCst);
+                true
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                let seq = GetClipboardSequenceNumber();
+                if let Some(slot) = EVENT_TX.get() {
+                    if let Ok(guard) = slot.lock() {
+                        if let Some(tx) = guard.as_ref() {
+                            let _ = tx.send(AppEvent::ClipboardUpdate { seq });
+                        }
+                    }
+                }
+                0
+            }
+            WM_HOTKEY => {
+                let ev = match wparam as i32 {
+                    HOTKEY_ID_PAUSE => Some(AppEvent::HotkeyPause),
+                    HOTKEY_ID_RESTORE => Some(AppEvent::HotkeyRestore {
+                        require_active_clipboard: false,
+                    }),
+                    _ => None,
+                };
+                if let Some(event) = ev {
+                    if let Some(slot) = EVENT_TX.get() {
+                        if let Ok(guard) = slot.lock() {
+                            if let Some(tx) = guard.as_ref() {
+                                let _ = tx.send(event);
+                            }
+                        }
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                uninstall_ll_hook();
+                UnregisterHotKey(hwnd, HOTKEY_ID_PAUSE);
+                UnregisterHotKey(hwnd, HOTKEY_ID_RESTORE);
+                RemoveClipboardFormatListener(hwnd);
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    /// Thread-safe handle to wake up the main Win32 UI thread for tray updates or shutdown.
+    #[derive(Clone, Copy)]
+    pub struct UiNotifier {
+        hwnd_raw: usize,
+    }
+
+    impl UiNotifier {
+        pub fn request_tray_refresh(&self) {
+            if self.hwnd_raw != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_APP_REFRESH_TRAY, 0, 0);
+                }
+            }
+        }
+
+        pub fn request_open_hotkey_dialog(&self) {
+            if self.hwnd_raw != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_APP_OPEN_HOTKEYS, 0, 0);
+                }
+            }
+        }
+
+        pub fn request_quit(&self) {
+            if self.hwnd_raw != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd_raw as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+    }
+
+    /// Main-thread hidden `HWND_MESSAGE` window hosting `AddClipboardFormatListener` + `RegisterHotKey`.
+    pub struct MessageWindow {
+        hwnd: HWND,
+    }
+
+    impl MessageWindow {
+        pub fn create(
+            tx: Sender<AppEvent>,
+            initial_pause: Option<HotkeySpec>,
+            initial_undo: Option<HotkeySpec>,
+        ) -> Result<(Self, UiNotifier, HotkeyStatus)> {
+            let slot = EVENT_TX.get_or_init(|| Arc::new(Mutex::new(None)));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(tx);
+            }
+
+            unsafe {
+                let hinstance = GetModuleHandleW(null());
+                let class_name = wide_null("UIPrivacyRedactMsgWindow");
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfnWndProc: Some(wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: class_name.as_ptr(),
+                    hIconSm: null_mut(),
+                };
+                RegisterClassExW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    hinstance,
+                    null(),
+                );
+                if hwnd.is_null() {
+                    return Err(anyhow!("CreateWindowExW(HWND_MESSAGE) failed"));
+                }
+
+                if AddClipboardFormatListener(hwnd) == 0 {
+                    DestroyWindow(hwnd);
+                    return Err(anyhow!("AddClipboardFormatListener failed"));
+                }
+
+                let win = Self { hwnd };
+                let hk_status = win.apply_hotkeys(initial_pause, initial_undo);
+                let notifier = UiNotifier {
+                    hwnd_raw: hwnd as usize,
+                };
+                Ok((win, notifier, hk_status))
+            }
+        }
+
+        pub fn suspend_hotkeys(&self) {
+            uninstall_ll_hook();
+            if let Ok(mut g) = PASSTHROUGH_UNDO.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = PASSTHROUGH_PAUSE.lock() {
+                *g = None;
+            }
+            unsafe {
+                UnregisterHotKey(self.hwnd, HOTKEY_ID_PAUSE);
+                UnregisterHotKey(self.hwnd, HOTKEY_ID_RESTORE);
+            }
+        }
+
+        pub fn apply_hotkeys(
+            &self,
+            pause: Option<HotkeySpec>,
+            undo: Option<HotkeySpec>,
+        ) -> HotkeyStatus {
+            self.suspend_hotkeys();
+            let mut need_hook = false;
+
+            let pause_ok = match pause {
+                Some(spec) if is_passthrough_editing_shortcut(spec) => {
+                    if let Ok(mut g) = PASSTHROUGH_PAUSE.lock() {
+                        *g = Some(spec);
+                    }
+                    need_hook = true;
+                    true
+                }
+                Some(spec) => unsafe {
+                    RegisterHotKey(self.hwnd, HOTKEY_ID_PAUSE, spec.win32_modifiers(), spec.vk) != 0
+                },
+                None => true,
+            };
+
+            let restore_ok = match undo {
+                Some(spec) if is_passthrough_editing_shortcut(spec) => {
+                    if let Ok(mut g) = PASSTHROUGH_UNDO.lock() {
+                        *g = Some(spec);
+                    }
+                    need_hook = true;
+                    true
+                }
+                Some(spec) => unsafe {
+                    RegisterHotKey(
+                        self.hwnd,
+                        HOTKEY_ID_RESTORE,
+                        spec.win32_modifiers(),
+                        spec.vk,
+                    ) != 0
+                },
+                None => true,
+            };
+
+            let hook_ok = if need_hook {
+                ensure_ll_hook_installed()
+            } else {
+                true
+            };
+
+            HotkeyStatus {
+                pause: pause_ok && (!pause.map(is_passthrough_editing_shortcut).unwrap_or(false) || hook_ok),
+                restore: restore_ok && (!undo.map(is_passthrough_editing_shortcut).unwrap_or(false) || hook_ok),
+            }
+        }
+
+        /// Blocking Win32 message loop serving tray icon, native context menu, clipboard, and hotkeys.
+        pub fn run_loop<F, G>(&self, mut on_refresh_tray: F, mut on_open_hotkeys: G)
+        where
+            F: FnMut(),
+            G: FnMut(&Self),
+        {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.hwnd == self.hwnd {
+                        if msg.message == WM_APP_REFRESH_TRAY {
+                            on_refresh_tray();
+                            continue;
+                        }
+                        if msg.message == WM_APP_OPEN_HOTKEYS {
+                            on_open_hotkeys(self);
+                            continue;
+                        }
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    use super::*;
+    use std::sync::mpsc::Sender;
+
+    pub struct SingleInstanceGuard;
+    impl SingleInstanceGuard {
+        pub fn acquire(_name: &str) -> Result<Option<Self>> {
+            Ok(Some(Self))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct UiNotifier;
+    impl UiNotifier {
+        pub fn request_tray_refresh(&self) {}
+        pub fn request_open_hotkey_dialog(&self) {}
+        pub fn request_quit(&self) {}
+    }
+
+    pub struct MessageWindow;
+    impl MessageWindow {
+        pub fn create(
+            _tx: Sender<AppEvent>,
+            _initial_pause: Option<HotkeySpec>,
+            _initial_undo: Option<HotkeySpec>,
+        ) -> Result<(Self, UiNotifier, HotkeyStatus)> {
+            Ok((Self, UiNotifier, HotkeyStatus::default()))
+        }
+        pub fn suspend_hotkeys(&self) {}
+        pub fn apply_hotkeys(
+            &self,
+            _pause: Option<HotkeySpec>,
+            _undo: Option<HotkeySpec>,
+        ) -> HotkeyStatus {
+            HotkeyStatus::default()
+        }
+        pub fn run_loop<F: FnMut(), G: FnMut(&Self)>(
+            &self,
+            _on_refresh_tray: F,
+            _on_open_hotkeys: G,
+        ) {
+        }
+    }
+
+    pub fn get_clipboard_sequence() -> u32 {
+        0
+    }
+    pub fn play_notify_beep() {}
+    pub fn read_clipboard_image() -> Result<Option<RgbImage>> {
+        Ok(None)
+    }
+    pub fn write_clipboard_image(_img: &RgbImage) -> Result<u32> {
+        Err(anyhow!("Clipboard write is only implemented on Windows"))
+    }
+}
+
+pub use platform::{
+    get_clipboard_sequence, play_notify_beep, read_clipboard_image, write_clipboard_image,
+    MessageWindow, SingleInstanceGuard, UiNotifier,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn test_dib_and_png_roundtrip() {
+        let mut img = RgbImage::new(64, 48);
+        for y in 0..48 {
+            for x in 0..64 {
+                img.put_pixel(x, y, Rgb([(x * 4) as u8, (y * 5) as u8, 120]));
+            }
+        }
+        let dib = encode_dib_bytes(&img).expect("encode_dib_bytes failed");
+        let decoded = decode_dib_image(&dib).expect("decode_dib_image failed");
+        assert_eq!(decoded.dimensions(), (64, 48));
+        assert_eq!(decoded.as_raw(), img.as_raw());
+
+        let png = encode_png_bytes(&img).expect("encode_png_bytes failed");
+        let decoded_png = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .expect("decode PNG failed")
+            .to_rgb8();
+        assert_eq!(decoded_png.as_raw(), img.as_raw());
+    }
+}

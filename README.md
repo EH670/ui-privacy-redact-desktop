@@ -1,19 +1,36 @@
 # ui-privacy-redact-desktop
 
-Lightweight, 100% offline **system-tray desktop app** built with **Tauri v2 (Rust + ONNX Runtime)** for automatic screenshot privacy redaction on Windows (and macOS).
+Pure-Rust, zero-frontend, 100% offline **Windows system-tray utility** for automatic screenshot privacy redaction (`ort` ONNX Runtime DirectML/CPU + native Win32 clipboard listener).
 
 Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/ui-privacy-redact).
 
-## Planned Features
-- **Zero-polling clipboard auto-redaction**: Native Win32 `AddClipboardFormatListener` captures new screenshots from any tool (Win+Shift+S, QQ/WeChat, Snipaste, PixPin, ShareX), runs local ONNX inference (`~15–90 ms`), and writes the redacted `CF_DIB` + `PNG` image back seamlessly.
-- **Anti-loop & safety net**: Content-hash + sequence loop guard, zero-detection passthrough (clean screenshots untouched), `Ctrl+Alt+Shift+P` pause/resume, and `Ctrl+Alt+Shift+Z` one-key restore of the last unredacted original.
-- **System tray & native notifications**: Tray menu for mode (`blur` / `mosaic` / `solid`), strength, padding, per-category toggles (`chat_sidebar`, `contact_list`, `project_tree`, `browser_tabs`), autostart, and model selection (`v6_s` / `v6_n` downloaded & SHA-256 verified on demand from upstream GitHub Releases).
-- **Quick interactive editor popup**: Re-open the last screenshot in a lightweight window to click-toggle detected boxes or drag-draw manual masks before copying back to clipboard.
+## Features
+- **Zero WebView / Zero Frontend**: Single native Rust binary with Windows system tray icon (left-click or right-click opens native context menu).
+- **Zero-polling Win32 clipboard auto-redaction**: `AddClipboardFormatListener` on hidden `HWND_MESSAGE` window; directly reads `PNG`/`CF_DIB` (bypassing `CF_HDROP` shadowing), runs local ONNX inference (~20 ms DirectML / ~100 ms CPU), and writes dual-format `CF_DIB` + `PNG` back seamlessly.
+- **Anti-loop & safety net**:
+  - Sequence number + 32-entry SHA-256 content-hash ring buffer
+  - Zero-detection passthrough (clean screenshots untouched) & startup sequence priming
+  - `Ctrl+Z` (default, pass-through) — Toggle last screenshot between unredacted original (1st press) and redacted version (2nd press) while the screenshot is active on the clipboard, without swallowing normal Undo in other apps
+  - `Ctrl+Alt+Shift+P` — Pause / Resume auto-redaction (images copied while paused are not retroactively redacted)
+- **Clean Tray Menu**:
+  - Live status & count
+  - **撤回上次打码 (恢复原图)** / **暂停或恢复自动打码**
+  - **打码方式**（高斯模糊 / 像素马赛克 / 纯色遮挡）
+  - **保护区域**（`chat_sidebar` / `contact_list` / `project_tree` / `browser_tabs`）
+  - **快捷键设置...**（原生 Win32 录键弹窗，支持自定义/清除/恢复默认/冲突检测/热生效）
+  - **更多设置**（强度档位、模型切换 `v6_s`/`v6_n`、DirectML GPU 加速、提示音、开机自启、打开配置目录）
+  - **退出**
+- **First-run SHA-256 model cache**: Automatically verifies & caches weights from [models-manifest.json](models-manifest.json) into `%LOCALAPPDATA%\ui-privacy-redact-desktop\models\`.
 
-## Architecture
-- **Upstream ML & SDK repo**: https://github.com/EH670/ui-privacy-redact
-- **Model manifest**: [models-manifest.json](models-manifest.json)
-- **Developer handoff & spec**: [HANDOFF.md](HANDOFF.md)
+## Build & Run
+
+```powershell
+# Run unit tests (includes ONNX parity tests against ../ui-privacy-redact)
+cargo test -- --nocapture
+
+# Build standalone release executable (target\release\ui-privacy-redact-desktop.exe)
+cargo build --release
+```
 
 ## License
 [MIT](LICENSE)
