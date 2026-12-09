@@ -1,0 +1,18 @@
+# Rust / Cargo
+/target/
+src-tauri/target/
+**/*.rs.bk
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Local model caches & scratch
+*.onnx
+*.pt
+*.zip
+*.msi
+*.exe
+.DS_Store
+Thumbs.db
