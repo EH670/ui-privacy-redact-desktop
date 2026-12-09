@@ -19,13 +19,13 @@ Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/u
   - Automatic `Win+V` clipboard history & cloud sync exclusion when restoring unredacted originals (`CanIncludeInClipboardHistory=0`, `CanUploadClipboardDataToCloud=0`)
   - Optional zero-focus click-through native Win32 bottom-right toast pill (adaptive dark/light, auto-hides after 1.8 s)
   - `Ctrl+Alt+Shift+P` — Pause / Resume auto-redaction (images copied while paused are not retroactively redacted)
-- **Clean Native Tray Menu**:
-  - Live status & count
-  - **撤回打码 / 恢复打码** · **暂停 / 恢复自动打码**
-  - **打码方式**（模糊 / 马赛克 / 纯色 + 强度：轻 / 中 / 重）
-  - **保护区域**（聊天侧栏 / 联系人列表 / 项目文件树 / 浏览器标签栏；`config.json` 另支持按类别 `class_thresholds` 覆盖）
-  - **快捷键...**（极简原生 Win32 录键弹窗，支持自定义/清除/恢复默认/冲突检测/热生效）
-  - **设置**（灵敏度、轻提示、提示音、空闲休眠、撤回不入历史、开机自启、打开数据目录）
+- **Clean Native Tray Menu (Auto OS Language: 简体中文 / 繁體中文 / English / 日本語 / 한국어)**:
+  - Automatically matches Windows UI language via `GetUserDefaultUILanguage` (overrideable via `language` in `config.json` or `UI_PRIVACY_LANG`)
+  - Live status & count, Undo/Reapply, Pause/Resume
+  - **Style** (Blur / Mosaic / Solid + Light / Medium / Heavy strength)
+  - **Regions** (Chat Sidebar / Contact List / Project Tree / Browser Tabs; optional per-class `class_thresholds` in `config.json`)
+  - **Hotkeys...** (minimal native Win32 hotkey recorder dialog with conflict detection & live reload)
+  - **Settings** (Sensitivity, Toast Notice, Sound, Idle Sleep, Skip Win+V History, Launch at Startup, Open Data Folder)
   - **退出**
 - **First-run SHA-256 model cache**: Automatically verifies & caches weights from [models-manifest.json](models-manifest.json) (plus pre-built `.opt2.ort` mmap cache) into `%LOCALAPPDATA%\ui-privacy-redact-desktop\models\`.
 

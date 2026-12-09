@@ -15,6 +15,7 @@ use ui_privacy_redact_desktop::clipboard::{
 use ui_privacy_redact_desktop::config::{app_data_dir, load_config};
 use ui_privacy_redact_desktop::detector::RedactionMode;
 use ui_privacy_redact_desktop::hotkeys::{parse_hotkey, show_hotkey_dialog};
+use ui_privacy_redact_desktop::i18n::{fmt_hotkey_conflict, fmt_toast_redacted, init_lang, tr};
 use ui_privacy_redact_desktop::manifest::{download_and_verify_model, load_manifest};
 use ui_privacy_redact_desktop::toast::ToastWindow;
 use ui_privacy_redact_desktop::tray::TrayController;
@@ -38,7 +39,7 @@ fn spawn_model_loader(
 ) {
     rt.spawn(async move {
         let Some(entry) = state.model_entry(&model_id) else {
-            state.set_status_error(Some(format!("未知模型 {model_id}")));
+            state.set_status_error(Some(format!("{} {model_id}", tr().err_unknown_model)));
             notifier.request_tray_refresh();
             return;
         };
@@ -55,7 +56,7 @@ fn spawn_model_loader(
             Err(err) => {
                 eprintln!("[ui-privacy-redact] Model download error: {err}");
                 state.set_download_progress(None);
-                state.set_status_error(Some(format!("下载失败: {err}")));
+                state.set_status_error(Some(format!("{}: {err}", tr().err_download_failed)));
                 notifier.request_tray_refresh();
                 return;
             }
@@ -79,10 +80,10 @@ fn spawn_model_loader(
             }
             Ok(Err(err)) => {
                 eprintln!("[ui-privacy-redact] ONNX load error: {err}");
-                state.set_status_error(Some(format!("模型加载失败: {err}")));
+                state.set_status_error(Some(format!("{}: {err}", tr().err_model_load_failed)));
             }
             Err(err) => {
-                state.set_status_error(Some(format!("加载任务中断: {err}")));
+                state.set_status_error(Some(format!("{}: {err}", tr().err_task_interrupted)));
             }
         }
         notifier.request_tray_refresh();
@@ -102,6 +103,7 @@ fn main() {
 
     let manifest = load_manifest().expect("embedded models-manifest.json must be valid");
     let mut cfg = load_config();
+    let _lang = init_lang(&cfg.language);
     if let Some(auto) = build_auto_launch() {
         if cfg.autostart {
             // Default-on autostart: register (or refresh exe path if moved) in HKCU\...\Run
@@ -171,7 +173,12 @@ fn main() {
                         if paused { "Paused" } else { "Resumed" }
                     );
                     if worker_state.config().show_toast {
-                        notifier.request_toast(if paused { "已暂停" } else { "已恢复" });
+                        let s = tr();
+                        notifier.request_toast(if paused {
+                            s.toast_paused
+                        } else {
+                            s.toast_resumed
+                        });
                     }
                     notifier.request_tray_refresh();
                 }
@@ -190,10 +197,11 @@ fn main() {
                             }
                         );
                         if worker_state.config().show_toast {
+                            let s = tr();
                             notifier.request_toast(if showing_original {
-                                "已还原原图"
+                                s.toast_restored
                             } else {
-                                "已恢复打码"
+                                s.toast_reapplied
                             });
                         }
                         notifier.request_tray_refresh();
@@ -208,7 +216,7 @@ fn main() {
                             "[ui-privacy-redact] Redacted {count} region(s) in {inference_ms:.1} ms."
                         );
                         if worker_state.config().show_toast {
-                            notifier.request_toast(format!("已打码 {count} 处"));
+                            notifier.request_toast(fmt_toast_redacted(count));
                         }
                         notifier.request_tray_refresh();
                     }
@@ -228,10 +236,11 @@ fn main() {
                         if let Ok(Some(showing_original)) = worker_state.toggle_last_redaction(false) {
                             let cfg = worker_state.config();
                             if cfg.show_toast {
+                                let s = tr();
                                 notifier.request_toast(if showing_original {
-                                    "已还原原图"
+                                    s.toast_restored
                                 } else {
-                                    "已恢复打码"
+                                    s.toast_reapplied
                                 });
                             }
                             notifier.request_tray_refresh();
@@ -382,25 +391,25 @@ fn main() {
                 &cur_cfg.hotkey_pause,
                 |new_pause, new_undo| {
                     let st = win.apply_hotkeys(new_pause, new_undo);
+                    let s = tr();
                     let mut conflicts = Vec::new();
                     if new_undo.is_some() && !st.restore {
                         conflicts.push(format!(
-                            "撤回快捷键（{}）",
+                            "{} ({})",
+                            s.hk_name_undo,
                             new_undo.unwrap().to_canonical_string()
                         ));
                     }
                     if new_pause.is_some() && !st.pause {
                         conflicts.push(format!(
-                            "暂停快捷键（{}）",
+                            "{} ({})",
+                            s.hk_name_pause,
                             new_pause.unwrap().to_canonical_string()
                         ));
                     }
                     if !conflicts.is_empty() {
                         win.suspend_hotkeys();
-                        return Err(format!(
-                            "{} 已被其他程序占用，请更换其他组合键。",
-                            conflicts.join("、")
-                        ));
+                        return Err(fmt_hotkey_conflict(&conflicts));
                     }
                     applied_status = Some(st);
                     Ok(())

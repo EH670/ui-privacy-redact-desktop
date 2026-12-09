@@ -4,6 +4,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::clipboard::is_system_light_taskbar;
 use crate::detector::RedactionMode;
+use crate::i18n::{fmt_redacted_count_tooltip, fmt_status_running_count, tr};
 use crate::watcher::TraySnapshot;
 
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
@@ -54,56 +55,59 @@ fn load_tray_icons() -> Result<IconSet> {
 }
 
 fn category_label(cat: &str) -> &'static str {
+    let s = tr();
     match cat {
-        "chat_sidebar" => "聊天侧栏",
-        "contact_list" => "联系人列表",
-        "project_tree" => "项目文件树",
-        "browser_tabs" => "浏览器标签栏",
-        _ => "未知区域",
+        "chat_sidebar" => s.cat_chat_sidebar,
+        "contact_list" => s.cat_contact_list,
+        "project_tree" => s.cat_project_tree,
+        "browser_tabs" => s.cat_browser_tabs,
+        _ => s.cat_unknown,
     }
 }
 
 pub fn format_tooltip(snap: &TraySnapshot) -> String {
+    let s = tr();
     if let Some(dl) = &snap.download_message {
         return format!("UI Privacy Redact · {dl}");
     }
     if let Some(err) = &snap.status_error {
-        return format!("UI Privacy Redact · 错误: {err}");
+        return format!("UI Privacy Redact · {}{err}", s.status_error_prefix);
     }
     if !snap.model_ready {
-        return "UI Privacy Redact · 准备中...".to_string();
+        return format!("UI Privacy Redact · {}", s.status_preparing);
     }
     if snap.paused {
-        return "UI Privacy Redact · 已暂停".to_string();
+        return format!("UI Privacy Redact · {}", s.status_paused);
     }
     if snap.stats.redacted > 0 {
-        format!("UI Privacy Redact · 已打码 {} 张", snap.stats.redacted)
+        fmt_redacted_count_tooltip(snap.stats.redacted)
     } else {
-        "UI Privacy Redact · 运行中".to_string()
+        format!("UI Privacy Redact · {}", s.status_running)
     }
 }
 
 pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
+    let s = tr();
     let status_text = if let Some(dl) = &snap.download_message {
         dl.clone()
     } else if let Some(err) = &snap.status_error {
-        format!("错误：{err}")
+        format!("{}{err}", s.status_error_prefix)
     } else if !snap.model_ready {
-        "正在初始化模型...".to_string()
+        s.status_initializing.to_string()
     } else if snap.paused {
-        "已暂停".to_string()
+        s.status_paused.to_string()
     } else if snap.stats.redacted > 0 {
-        format!("运行中 · 已打码 {} 张", snap.stats.redacted)
+        fmt_status_running_count(snap.stats.redacted)
     } else {
-        "运行中".to_string()
+        s.status_running.to_string()
     };
 
     let menu = Menu::new();
     let status_item = MenuItem::with_id("status", status_text, false, None);
     let undo_base = if snap.last_showing_original {
-        "恢复打码"
+        s.menu_redo
     } else {
-        "撤回打码"
+        s.menu_undo
     };
     let undo_label = if snap.config.hotkey_undo.is_empty() {
         undo_base.to_string()
@@ -113,9 +117,9 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
     let undo_item = MenuItem::with_id("undo_redact", undo_label, snap.has_last_original, None);
 
     let pause_base = if snap.paused {
-        "恢复自动打码"
+        s.menu_resume
     } else {
-        "暂停自动打码"
+        s.menu_pause
     };
     let pause_label = if snap.config.hotkey_pause.is_empty() {
         pause_base.to_string()
@@ -123,27 +127,26 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         format!("{pause_base}\t{}", snap.config.hotkey_pause)
     };
     let pause_item = MenuItem::with_id("toggle_pause", pause_label, true, None);
-    let hotkeys_item = MenuItem::with_id("open_hotkeys", "快捷键...", true, None);
+    let hotkeys_item = MenuItem::with_id("open_hotkeys", s.menu_hotkeys, true, None);
 
-    // 打码方式 (模式 + 强度合在一个紧凑子菜单)
-    let mode_sub = Submenu::new("打码方式", true);
+    let mode_sub = Submenu::new(s.menu_mode, true);
     let m_blur = CheckMenuItem::with_id(
         "mode_blur",
-        "模糊",
+        s.mode_blur,
         true,
         snap.config.mode == RedactionMode::Blur,
         None,
     );
     let m_mosaic = CheckMenuItem::with_id(
         "mode_mosaic",
-        "马赛克",
+        s.mode_mosaic,
         true,
         snap.config.mode == RedactionMode::Mosaic,
         None,
     );
     let m_solid = CheckMenuItem::with_id(
         "mode_solid",
-        "纯色",
+        s.mode_solid,
         true,
         snap.config.mode == RedactionMode::Solid,
         None,
@@ -154,7 +157,11 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         &m_solid,
         &PredefinedMenuItem::separator(),
     ])?;
-    for (val, lbl) in [(10u32, "强度：轻"), (16, "强度：中"), (24, "强度：重")] {
+    for (val, lbl) in [
+        (10u32, s.strength_light),
+        (16, s.strength_medium),
+        (24, s.strength_heavy),
+    ] {
         let item = CheckMenuItem::with_id(
             format!("strength_{val}"),
             lbl,
@@ -165,8 +172,7 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         mode_sub.append(&item)?;
     }
 
-    // 保护区域
-    let cat_sub = Submenu::new("保护区域", true);
+    let cat_sub = Submenu::new(s.menu_regions, true);
     for cat in ["chat_sidebar", "contact_list", "project_tree", "browser_tabs"] {
         let checked = snap.config.categories.iter().any(|c| c == cat);
         let item = CheckMenuItem::with_id(
@@ -179,14 +185,13 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         cat_sub.append(&item)?;
     }
 
-    // 设置 (精简项，锁定单一轻量模型)
-    let more_sub = Submenu::new("设置", true);
+    let more_sub = Submenu::new(s.menu_settings, true);
 
-    let conf_sub = Submenu::new("灵敏度", true);
+    let conf_sub = Submenu::new(s.menu_sensitivity, true);
     for (val, id, lbl) in [
-        (0.35f32, "conf_35", "高"),
-        (0.50f32, "conf_50", "标准"),
-        (0.65f32, "conf_65", "严格"),
+        (0.35f32, "conf_35", s.sens_high),
+        (0.50f32, "conf_50", s.sens_standard),
+        (0.65f32, "conf_65", s.sens_strict),
     ] {
         let item = CheckMenuItem::with_id(
             id,
@@ -200,40 +205,40 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
 
     let toast_item = CheckMenuItem::with_id(
         "toggle_toast",
-        "轻提示",
+        s.opt_toast,
         true,
         snap.config.show_toast,
         None,
     );
     let beep_item = CheckMenuItem::with_id(
         "toggle_beep",
-        "提示音",
+        s.opt_beep,
         true,
         snap.config.beep_on_redact,
         None,
     );
     let idle_item = CheckMenuItem::with_id(
         "toggle_idle_unload",
-        "空闲休眠",
+        s.opt_idle_sleep,
         true,
         snap.config.idle_unload_secs > 0,
         None,
     );
     let hist_item = CheckMenuItem::with_id(
         "toggle_exclude_history",
-        "撤回不入历史",
+        s.opt_exclude_history,
         true,
         snap.config.exclude_clipboard_history,
         None,
     );
     let autostart_item = CheckMenuItem::with_id(
         "toggle_autostart",
-        "开机自启",
+        s.opt_autostart,
         true,
         snap.config.autostart,
         None,
     );
-    let open_dir_item = MenuItem::with_id("open_data_dir", "打开数据目录", true, None);
+    let open_dir_item = MenuItem::with_id("open_data_dir", s.opt_open_data_dir, true, None);
     more_sub.append_items(&[
         &conf_sub,
         &PredefinedMenuItem::separator(),
@@ -246,7 +251,7 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         &open_dir_item,
     ])?;
 
-    let quit_item = MenuItem::with_id("quit", "退出", true, None);
+    let quit_item = MenuItem::with_id("quit", s.menu_quit, true, None);
 
     menu.append_items(&[
         &status_item,

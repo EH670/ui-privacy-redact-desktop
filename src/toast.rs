@@ -62,7 +62,7 @@ mod platform {
     }
 
     unsafe fn create_ui_font(dpi: i32) -> *mut std::ffi::c_void {
-        let face = wide_null("Segoe UI");
+        let face = wide_null(crate::i18n::current_lang().ui_font_face());
         let height = -scale_px(14, dpi);
         CreateFontW(
             height,

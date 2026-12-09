@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod config;
 pub mod detector;
 pub mod hotkeys;
+pub mod i18n;
 pub mod manifest;
 pub mod toast;
 pub mod tray;

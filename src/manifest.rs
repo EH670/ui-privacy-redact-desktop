@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::app_data_dir;
+use crate::i18n::{fmt_downloading, fmt_verifying_sha};
 use crate::detector::PrivacyClassMeta;
 
 const EMBEDDED_MANIFEST_JSON: &str = include_str!("../models-manifest.json");
@@ -150,7 +151,7 @@ where
         filename: entry.filename.clone(),
         downloaded_bytes: 0,
         total_bytes: entry.size_bytes,
-        message: format!("正在下载 {}...", entry.id),
+        message: fmt_downloading(&entry.id, None),
     });
 
     let client = reqwest::Client::builder()
@@ -198,7 +199,7 @@ where
                 filename: entry.filename.clone(),
                 downloaded_bytes: downloaded,
                 total_bytes,
-                message: format!("正在下载 {} ({pct}%)", entry.id),
+                message: fmt_downloading(&entry.id, Some(pct)),
             });
         }
     }
@@ -211,7 +212,7 @@ where
         filename: entry.filename.clone(),
         downloaded_bytes: downloaded,
         total_bytes,
-        message: format!("校验 {} SHA-256...", entry.id),
+        message: fmt_verifying_sha(&entry.id),
     });
 
     let actual_hex = hex::encode(hasher.finalize());

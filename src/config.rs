@@ -34,6 +34,18 @@ pub struct AppConfig {
     pub idle_unload_secs: u64,
     /// Mark restored unredacted originals so Windows `Win+V` clipboard history & cloud sync ignore them.
     pub exclude_clipboard_history: bool,
+    /// UI language (`"auto"`, `"zh-CN"`, `"zh-TW"`, `"en"`, `"ja"`, `"ko"`). Defaults to OS language.
+    #[serde(default = "default_auto_lang", skip_serializing_if = "is_auto_lang")]
+    pub language: String,
+}
+
+fn default_auto_lang() -> String {
+    "auto".to_string()
+}
+
+fn is_auto_lang(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto")
 }
 
 impl Default for AppConfig {
@@ -59,6 +71,7 @@ impl Default for AppConfig {
             hotkey_pause: DEFAULT_HOTKEY_PAUSE.to_string(),
             idle_unload_secs: 180,
             exclude_clipboard_history: true,
+            language: default_auto_lang(),
         }
     }
 }
@@ -81,6 +94,9 @@ impl AppConfig {
         });
         self.selected_model = "v6_s_int8".to_string();
         self.use_directml = false;
+        if self.language.trim().is_empty() {
+            self.language = default_auto_lang();
+        }
         self.hotkey_undo = match parse_hotkey(&self.hotkey_undo) {
             Ok(Some(hk)) => hk.to_canonical_string(),
             Ok(None) => String::new(),

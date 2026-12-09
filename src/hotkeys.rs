@@ -241,7 +241,7 @@ pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
     for part in trimmed.split('+') {
         let tok = part.trim();
         if tok.is_empty() {
-            return Err(format!("无效快捷键格式: {raw}"));
+            return Err(crate::i18n::fmt_hotkey_invalid_format(raw));
         }
         match tok.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => spec.ctrl = true,
@@ -250,9 +250,10 @@ pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
             "win" | "super" | "meta" => spec.win = true,
             _ => {
                 if got_key {
-                    return Err(format!("包含多个主键: {raw}"));
+                    return Err(crate::i18n::fmt_hotkey_multi_key(raw));
                 }
-                let vk = name_to_vk(tok).ok_or_else(|| format!("不支持的按键: {tok}"))?;
+                let vk = name_to_vk(tok)
+                    .ok_or_else(|| crate::i18n::fmt_hotkey_unsupported_key(tok))?;
                 spec.vk = vk;
                 got_key = true;
             }
@@ -260,7 +261,7 @@ pub fn parse_hotkey(raw: &str) -> Result<Option<HotkeySpec>, String> {
     }
 
     if !got_key || !spec.is_valid() {
-        return Err(format!("快捷键需包含修饰键（Ctrl/Alt/Shift/Win）或功能键 F1-F12: {raw}"));
+        return Err(crate::i18n::fmt_hotkey_need_modifier(raw));
     }
     Ok(Some(spec))
 }
@@ -334,20 +335,21 @@ mod dialog {
 
     fn display_binding(val: &str) -> String {
         if val.trim().is_empty() {
-            "未设置".to_string()
+            crate::i18n::tr().hk_unset.to_string()
         } else {
             val.to_string()
         }
     }
 
     fn refresh_buttons(st: &DialogState) {
+        let s = crate::i18n::tr();
         let undo_text = if st.recording == Some(Slot::Undo) {
-            "请按下快捷键...".to_string()
+            s.hk_recording.to_string()
         } else {
             display_binding(&st.undo_val)
         };
         let pause_text = if st.recording == Some(Slot::Pause) {
-            "请按下快捷键...".to_string()
+            s.hk_recording.to_string()
         } else {
             display_binding(&st.pause_val)
         };
@@ -360,7 +362,7 @@ mod dialog {
     }
 
     fn show_warning(parent: HWND, msg: &str) {
-        let title = wide_null("快捷键设置");
+        let title = wide_null(crate::i18n::tr().hk_title);
         let text = wide_null(msg);
         unsafe {
             MessageBoxW(parent, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
@@ -423,7 +425,7 @@ mod dialog {
                                 && !st.pause_val.is_empty()
                                 && st.undo_val.eq_ignore_ascii_case(&st.pause_val)
                             {
-                                show_warning(hwnd, "两个功能不能使用相同的快捷键。");
+                                show_warning(hwnd, crate::i18n::tr().hk_err_duplicate);
                                 return;
                             }
                             st.confirmed = true;
@@ -600,12 +602,13 @@ mod dialog {
             };
             let sc = |v: i32| ((v as f64) * (dpi as f64) / 96.0).round() as i32;
 
+            let s = crate::i18n::tr();
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
             let ex_style = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
             let mut wr = RECT {
                 left: 0,
                 top: 0,
-                right: sc(440),
+                right: sc(470),
                 bottom: sc(158),
             };
             AdjustWindowRectEx(&mut wr, style, 0, ex_style);
@@ -616,7 +619,7 @@ mod dialog {
             let pos_x = ((screen_w - win_w) / 2).max(0);
             let pos_y = ((screen_h - win_h) / 2).max(0);
 
-            let title = wide_null("快捷键设置");
+            let title = wide_null(s.hk_title);
             let hwnd = CreateWindowExW(
                 ex_style,
                 cls_name.as_ptr(),
@@ -635,7 +638,7 @@ mod dialog {
                 return None;
             }
 
-            let font_face = wide_null("Microsoft YaHei UI");
+            let font_face = wide_null(crate::i18n::current_lang().ui_font_face());
             let font = CreateFontW(
                 -sc(14),
                 0,
@@ -656,11 +659,11 @@ mod dialog {
             // Row 1: Undo / Toggle redaction
             create_child(
                 "STATIC",
-                "撤回/恢复：",
+                s.hk_label_undo,
                 SS_CENTERIMAGE,
                 sc(20),
                 sc(20),
-                sc(88),
+                sc(116),
                 sc(30),
                 hwnd,
                 0,
@@ -671,9 +674,9 @@ mod dialog {
                 "BUTTON",
                 &display_binding(initial_undo),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(112),
+                sc(140),
                 sc(20),
-                sc(240),
+                sc(232),
                 sc(30),
                 hwnd,
                 ID_BTN_UNDO_REC,
@@ -682,11 +685,11 @@ mod dialog {
             );
             create_child(
                 "BUTTON",
-                "清除",
+                s.hk_btn_clear,
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(360),
+                sc(380),
                 sc(20),
-                sc(60),
+                sc(70),
                 sc(30),
                 hwnd,
                 ID_BTN_UNDO_CLR,
@@ -697,11 +700,11 @@ mod dialog {
             // Row 2: Pause / Resume
             create_child(
                 "STATIC",
-                "暂停/恢复：",
+                s.hk_label_pause,
                 SS_CENTERIMAGE,
                 sc(20),
                 sc(62),
-                sc(88),
+                sc(116),
                 sc(30),
                 hwnd,
                 0,
@@ -712,9 +715,9 @@ mod dialog {
                 "BUTTON",
                 &display_binding(initial_pause),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(112),
+                sc(140),
                 sc(62),
-                sc(240),
+                sc(232),
                 sc(30),
                 hwnd,
                 ID_BTN_PAUSE_REC,
@@ -723,11 +726,11 @@ mod dialog {
             );
             create_child(
                 "BUTTON",
-                "清除",
+                s.hk_btn_clear,
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(360),
+                sc(380),
                 sc(62),
-                sc(60),
+                sc(70),
                 sc(30),
                 hwnd,
                 ID_BTN_PAUSE_CLR,
@@ -738,11 +741,11 @@ mod dialog {
             // Bottom action buttons
             create_child(
                 "BUTTON",
-                "恢复默认",
+                s.hk_btn_reset,
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 sc(20),
                 sc(110),
-                sc(88),
+                sc(108),
                 sc(30),
                 hwnd,
                 ID_BTN_RESET,
@@ -751,9 +754,9 @@ mod dialog {
             );
             create_child(
                 "BUTTON",
-                "保存",
+                s.hk_btn_save,
                 WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                sc(244),
+                sc(274),
                 sc(110),
                 sc(84),
                 sc(30),
@@ -764,9 +767,9 @@ mod dialog {
             );
             create_child(
                 "BUTTON",
-                "取消",
+                s.hk_btn_cancel,
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(336),
+                sc(366),
                 sc(110),
                 sc(84),
                 sc(30),

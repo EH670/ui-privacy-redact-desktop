@@ -160,7 +160,7 @@ impl AppState {
                 paused: false,
                 verified_model: None,
                 detector_loaded: false,
-                active_provider: "待命".to_string(),
+                active_provider: crate::i18n::tr().provider_standby.to_string(),
                 last_infer_at: None,
                 status_error: None,
                 download_message: None,
@@ -266,9 +266,9 @@ impl AppState {
                 inner.verified_model = Some((model_id.to_string(), path_buf));
                 inner.detector_loaded = false;
                 inner.active_provider = if prefer_directml {
-                    "DirectML 待命".to_string()
+                    format!("DirectML {}", crate::i18n::tr().provider_standby)
                 } else {
-                    "CPU 待命".to_string()
+                    format!("CPU {}", crate::i18n::tr().provider_standby)
                 };
                 inner.last_infer_at = None;
                 inner.status_error = None;
@@ -307,9 +307,9 @@ impl AppState {
                 if let Ok(mut inner) = self.inner.lock() {
                     inner.detector_loaded = false;
                     inner.active_provider = if inner.config.use_directml {
-                        "DirectML 休眠".to_string()
+                        format!("DirectML {}", crate::i18n::tr().provider_sleeping)
                     } else {
-                        "CPU 休眠".to_string()
+                        format!("CPU {}", crate::i18n::tr().provider_sleeping)
                     };
                 }
                 trim_process_memory();
@@ -514,7 +514,8 @@ impl AppState {
                         drop(det_guard);
                         let mut inner = self.inner.lock().unwrap();
                         inner.stats.errors += 1;
-                        inner.status_error = Some(format!("模型唤醒失败: {err}"));
+                        inner.status_error =
+                            Some(format!("{}: {err}", crate::i18n::tr().err_wakeup_failed));
                         return WatchOutcome::Error(format!("Lazy ONNX load failed: {err}"));
                     }
                 }
