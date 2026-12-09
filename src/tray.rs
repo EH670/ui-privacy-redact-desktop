@@ -55,73 +55,67 @@ fn load_tray_icons() -> Result<IconSet> {
 
 fn category_label(cat: &str) -> &'static str {
     match cat {
-        "chat_sidebar" => "AI 对话侧栏 (chat_sidebar)",
-        "contact_list" => "聊天联系人 (contact_list)",
-        "project_tree" => "IDE 文件树 (project_tree)",
-        "browser_tabs" => "浏览器标签栏 (browser_tabs)",
+        "chat_sidebar" => "聊天侧栏",
+        "contact_list" => "联系人列表",
+        "project_tree" => "项目文件树",
+        "browser_tabs" => "浏览器标签栏",
         _ => "未知区域",
     }
 }
 
+fn model_label(id: &str, size_bytes: u64) -> String {
+    let mb = size_bytes as f64 / (1024.0 * 1024.0);
+    let name = match id {
+        "v6_n_int8" => "v6_n INT8",
+        "v6_s_int8" => "v6_s INT8",
+        "v6_n" => "v6_n FP32",
+        "v6_s" => "v6_s FP32",
+        other => other,
+    };
+    format!("{name} ({mb:.1} MB)")
+}
+
 pub fn format_tooltip(snap: &TraySnapshot) -> String {
     if let Some(dl) = &snap.download_message {
-        return format!("UI Privacy Redact — {dl}");
+        return format!("UI Privacy Redact · {dl}");
     }
     if let Some(err) = &snap.status_error {
-        return format!("UI Privacy Redact — 错误: {err}");
+        return format!("UI Privacy Redact · 错误: {err}");
     }
     if !snap.model_ready {
-        return "UI Privacy Redact — 正在准备模型...".to_string();
+        return "UI Privacy Redact · 准备中...".to_string();
     }
     if snap.paused {
-        return format!(
-            "UI Privacy Redact — 已暂停 (本次已打码 {} 张)",
-            snap.stats.redacted
-        );
+        return "UI Privacy Redact · 已暂停".to_string();
     }
-    let mode_tag = if snap.detector_loaded {
-        snap.active_provider.as_str()
+    if snap.stats.redacted > 0 {
+        format!("UI Privacy Redact · 已打码 {} 张", snap.stats.redacted)
     } else {
-        "省内存休眠中"
-    };
-    format!(
-        "UI Privacy Redact — 监听中 ({} · {} · 已打码 {} 张)",
-        snap.active_model_id.as_deref().unwrap_or(""),
-        mode_tag,
-        snap.stats.redacted
-    )
+        "UI Privacy Redact · 运行中".to_string()
+    }
 }
 
 pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
     let status_text = if let Some(dl) = &snap.download_message {
-        format!("状态：{dl}")
+        dl.clone()
     } else if let Some(err) = &snap.status_error {
-        format!("状态：加载失败 ({err})")
+        format!("错误：{err}")
     } else if !snap.model_ready {
-        "状态：正在初始化模型...".to_string()
+        "正在初始化模型...".to_string()
     } else if snap.paused {
-        format!("状态：已暂停 · 已打码 {} 张", snap.stats.redacted)
-    } else if !snap.detector_loaded {
-        format!(
-            "状态：监听待命 ({} · 省内存) · 已打码 {} 张",
-            snap.active_model_id.as_deref().unwrap_or(""),
-            snap.stats.redacted
-        )
+        "已暂停".to_string()
+    } else if snap.stats.redacted > 0 {
+        format!("运行中 · 已打码 {} 张", snap.stats.redacted)
     } else {
-        format!(
-            "状态：监听中 ({} · {}) · 已打码 {} 张",
-            snap.active_model_id.as_deref().unwrap_or(""),
-            snap.active_provider,
-            snap.stats.redacted
-        )
+        "运行中".to_string()
     };
 
     let menu = Menu::new();
     let status_item = MenuItem::with_id("status", status_text, false, None);
     let undo_base = if snap.last_showing_original {
-        "恢复上次打码 (重新打码)"
+        "恢复打码"
     } else {
-        "撤回上次打码 (恢复原图)"
+        "撤回打码"
     };
     let undo_label = if snap.config.hotkey_undo.is_empty() {
         undo_base.to_string()
@@ -141,34 +135,49 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         format!("{pause_base}\t{}", snap.config.hotkey_pause)
     };
     let pause_item = MenuItem::with_id("toggle_pause", pause_label, true, None);
-    let hotkeys_item = MenuItem::with_id("open_hotkeys", "快捷键设置...", true, None);
+    let hotkeys_item = MenuItem::with_id("open_hotkeys", "快捷键...", true, None);
 
-    // 打码方式 submenu
+    // 打码方式 (模式 + 强度合在一个紧凑子菜单)
     let mode_sub = Submenu::new("打码方式", true);
     let m_blur = CheckMenuItem::with_id(
         "mode_blur",
-        "高斯模糊",
+        "模糊",
         true,
         snap.config.mode == RedactionMode::Blur,
         None,
     );
     let m_mosaic = CheckMenuItem::with_id(
         "mode_mosaic",
-        "像素马赛克",
+        "马赛克",
         true,
         snap.config.mode == RedactionMode::Mosaic,
         None,
     );
     let m_solid = CheckMenuItem::with_id(
         "mode_solid",
-        "纯色遮挡",
+        "纯色",
         true,
         snap.config.mode == RedactionMode::Solid,
         None,
     );
-    mode_sub.append_items(&[&m_blur, &m_mosaic, &m_solid])?;
+    mode_sub.append_items(&[
+        &m_blur,
+        &m_mosaic,
+        &m_solid,
+        &PredefinedMenuItem::separator(),
+    ])?;
+    for (val, lbl) in [(10u32, "强度：轻"), (16, "强度：中"), (24, "强度：重")] {
+        let item = CheckMenuItem::with_id(
+            format!("strength_{val}"),
+            lbl,
+            true,
+            snap.config.strength == val,
+            None,
+        );
+        mode_sub.append(&item)?;
+    }
 
-    // 保护区域 submenu
+    // 保护区域
     let cat_sub = Submenu::new("保护区域", true);
     for cat in ["chat_sidebar", "contact_list", "project_tree", "browser_tabs"] {
         let checked = snap.config.categories.iter().any(|c| c == cat);
@@ -182,28 +191,27 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         cat_sub.append(&item)?;
     }
 
-    // 更多设置 submenu
-    let more_sub = Submenu::new("更多设置", true);
-    for (val, lbl) in [
-        (10u32, "打码强度：轻度 (10)"),
-        (16, "打码强度：标准 (16)"),
-        (24, "打码强度：重度 (24)"),
-    ] {
+    // 设置 (折叠模型与灵敏度为二级子菜单，避免单层堆砌)
+    let more_sub = Submenu::new("设置", true);
+
+    let model_sub = Submenu::new("模型", true);
+    for m in &snap.models {
+        let active = snap.active_model_id.as_deref() == Some(m.id.as_str());
         let item = CheckMenuItem::with_id(
-            format!("strength_{val}"),
-            lbl,
+            format!("model_{}", m.id),
+            model_label(&m.id, m.size_bytes),
             true,
-            snap.config.strength == val,
+            active,
             None,
         );
-        more_sub.append(&item)?;
+        model_sub.append(&item)?;
     }
-    more_sub.append(&PredefinedMenuItem::separator())?;
 
+    let conf_sub = Submenu::new("灵敏度", true);
     for (val, id, lbl) in [
-        (0.35f32, "conf_35", "灵敏度：高召回 (0.35)"),
-        (0.50f32, "conf_50", "灵敏度：标准 (0.50)"),
-        (0.65f32, "conf_65", "灵敏度：严格 (0.65)"),
+        (0.35f32, "conf_35", "高"),
+        (0.50f32, "conf_50", "标准"),
+        (0.65f32, "conf_65", "严格"),
     ] {
         let item = CheckMenuItem::with_id(
             id,
@@ -212,73 +220,61 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
             (snap.config.conf_thresh - val).abs() < 0.03,
             None,
         );
-        more_sub.append(&item)?;
+        conf_sub.append(&item)?;
     }
-    more_sub.append(&PredefinedMenuItem::separator())?;
 
-    for m in &snap.models {
-        let active = snap.active_model_id.as_deref() == Some(m.id.as_str());
-        let mb = m.size_bytes as f64 / (1024.0 * 1024.0);
-        let item = CheckMenuItem::with_id(
-            format!("model_{}", m.id),
-            format!("模型：{} ({}, {:.1} MB)", m.id, m.backbone, mb),
-            true,
-            active,
-            None,
-        );
-        more_sub.append(&item)?;
-    }
-    more_sub.append(&PredefinedMenuItem::separator())?;
-
-    let dml_item = CheckMenuItem::with_id(
-        "toggle_directml",
-        "DirectML GPU 加速 (极速/高内存)",
-        true,
-        snap.config.use_directml,
-        None,
-    );
-    let idle_item = CheckMenuItem::with_id(
-        "toggle_idle_unload",
-        "空闲 3 分钟自动休眠 (省内存)",
-        true,
-        snap.config.idle_unload_secs > 0,
-        None,
-    );
-    let hist_item = CheckMenuItem::with_id(
-        "toggle_exclude_history",
-        "撤回原图不进剪贴板历史 (Win+V)",
-        true,
-        snap.config.exclude_clipboard_history,
-        None,
-    );
     let toast_item = CheckMenuItem::with_id(
         "toggle_toast",
-        "打码后右下角轻提示",
+        "轻提示",
         true,
         snap.config.show_toast,
         None,
     );
     let beep_item = CheckMenuItem::with_id(
         "toggle_beep",
-        "打码完成提示音",
+        "提示音",
         true,
         snap.config.beep_on_redact,
         None,
     );
+    let idle_item = CheckMenuItem::with_id(
+        "toggle_idle_unload",
+        "空闲休眠",
+        true,
+        snap.config.idle_unload_secs > 0,
+        None,
+    );
+    let hist_item = CheckMenuItem::with_id(
+        "toggle_exclude_history",
+        "撤回不入历史",
+        true,
+        snap.config.exclude_clipboard_history,
+        None,
+    );
+    let dml_item = CheckMenuItem::with_id(
+        "toggle_directml",
+        "GPU 加速",
+        true,
+        snap.config.use_directml,
+        None,
+    );
     let autostart_item = CheckMenuItem::with_id(
         "toggle_autostart",
-        "开机自动启动",
+        "开机自启",
         true,
         snap.config.autostart,
         None,
     );
-    let open_dir_item = MenuItem::with_id("open_data_dir", "打开配置与模型目录", true, None);
+    let open_dir_item = MenuItem::with_id("open_data_dir", "打开数据目录", true, None);
     more_sub.append_items(&[
-        &dml_item,
-        &idle_item,
-        &hist_item,
+        &model_sub,
+        &conf_sub,
+        &PredefinedMenuItem::separator(),
         &toast_item,
         &beep_item,
+        &idle_item,
+        &hist_item,
+        &dml_item,
         &autostart_item,
         &PredefinedMenuItem::separator(),
         &open_dir_item,

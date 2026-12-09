@@ -166,11 +166,7 @@ fn main() {
                         if paused { "Paused" } else { "Resumed" }
                     );
                     if worker_state.config().show_toast {
-                        notifier.request_toast(if paused {
-                            "已暂停自动打码"
-                        } else {
-                            "已恢复自动打码"
-                        });
+                        notifier.request_toast(if paused { "已暂停" } else { "已恢复" });
                     }
                     notifier.request_tray_refresh();
                 }
@@ -188,18 +184,12 @@ fn main() {
                                 "Re-applied redaction -> redacted screenshot on clipboard."
                             }
                         );
-                        let cfg = worker_state.config();
-                        if cfg.show_toast {
-                            let msg = if showing_original {
-                                if cfg.hotkey_undo.is_empty() {
-                                    "已还原原图".to_string()
-                                } else {
-                                    format!("已还原原图 · 再按 {} 恢复打码", cfg.hotkey_undo)
-                                }
+                        if worker_state.config().show_toast {
+                            notifier.request_toast(if showing_original {
+                                "已还原原图"
                             } else {
-                                "已恢复打码".to_string()
-                            };
-                            notifier.request_toast(msg);
+                                "已恢复打码"
+                            });
                         }
                         notifier.request_tray_refresh();
                     }
@@ -212,14 +202,8 @@ fn main() {
                         println!(
                             "[ui-privacy-redact] Redacted {count} region(s) in {inference_ms:.1} ms."
                         );
-                        let cfg = worker_state.config();
-                        if cfg.show_toast {
-                            let msg = if cfg.hotkey_undo.is_empty() {
-                                format!("已自动打码 {count} 处")
-                            } else {
-                                format!("已自动打码 {count} 处 · {} 撤回", cfg.hotkey_undo)
-                            };
-                            notifier.request_toast(msg);
+                        if worker_state.config().show_toast {
+                            notifier.request_toast(format!("已打码 {count} 处"));
                         }
                         notifier.request_tray_refresh();
                     }
