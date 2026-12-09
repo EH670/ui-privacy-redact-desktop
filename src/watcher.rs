@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,8 @@ use crate::clipboard::{
 };
 use crate::config::{save_config, AppConfig};
 use crate::detector::{
-    letterbox, merge_horizontal_tab_strips, redact_image_in_place, DetectOptions, Detection,
-    UIPrivacyDetector,
+    letterbox, merge_ensemble_detections, merge_horizontal_tab_strips, redact_image_in_place,
+    DetectOptions, Detection, UIPrivacyDetector,
 };
 use crate::manifest::{cached_ort_mmap_path, DownloadProgress, ModelEntry, ModelManifest};
 
@@ -130,7 +130,7 @@ struct LastRedactionPair {
 struct RuntimeInner {
     config: AppConfig,
     paused: bool,
-    verified_model: Option<(String, PathBuf)>,
+    verified_models: Vec<(String, PathBuf)>,
     detector_loaded: bool,
     active_provider: String,
     last_infer_at: Option<Instant>,
@@ -145,7 +145,7 @@ struct RuntimeInner {
 
 pub struct AppState {
     pub manifest: ModelManifest,
-    detector: Mutex<Option<UIPrivacyDetector>>,
+    detectors: Mutex<Vec<UIPrivacyDetector>>,
     inner: Mutex<RuntimeInner>,
 }
 
@@ -154,11 +154,11 @@ impl AppState {
         let initial_seq = get_clipboard_sequence();
         Self {
             manifest,
-            detector: Mutex::new(None),
+            detectors: Mutex::new(Vec::new()),
             inner: Mutex::new(RuntimeInner {
                 config,
                 paused: false,
-                verified_model: None,
+                verified_models: Vec::new(),
                 detector_loaded: false,
                 active_provider: crate::i18n::tr().provider_standby.to_string(),
                 last_infer_at: None,
@@ -211,59 +211,70 @@ impl AppState {
         }
     }
 
-    /// Register a SHA-256 verified model. When `preload == false` (idle sleep enabled), keeps
-    /// memory at ~15-20 MB until the first screenshot arrives; when `preload == true`, loads immediately.
-    pub fn register_verified_model(
+    /// Register SHA-256 verified ensemble models. When `preload == false` (idle sleep enabled),
+    /// pre-builds `.opt2.ort` caches once and stays at ~0.6 MB standby until first screenshot arrives.
+    pub fn register_verified_models(
         &self,
-        model_id: &str,
-        path: &Path,
+        verified: Vec<(String, PathBuf)>,
         prefer_directml: bool,
         preload: bool,
     ) -> Result<String> {
-        let path_buf = path.to_path_buf();
-        let ort_cache = cached_ort_mmap_path(&path_buf);
-
-        // Pre-generate the memory-mapped .ort cache once in the background if using CPU mode
-        if !prefer_directml {
-            let _ = UIPrivacyDetector::ensure_ort_mmap_cache(&path_buf, &ort_cache);
+        if verified.is_empty() {
+            return Err(anyhow!("No verified models provided"));
         }
 
+        // Pre-generate memory-mapped .ort caches once in the background for CPU mode
+        if !prefer_directml {
+            for (_, path_buf) in &verified {
+                let ort_cache = cached_ort_mmap_path(path_buf);
+                let _ = UIPrivacyDetector::ensure_ort_mmap_cache(path_buf, &ort_cache);
+            }
+        }
+
+        let primary_id = verified[0].0.clone();
+
         if preload {
-            let det = UIPrivacyDetector::load_with_ort_cache(
-                &path_buf,
-                Some(&ort_cache),
-                prefer_directml,
-            )?;
-            let provider = det.provider_name.clone();
+            let mut loaded = Vec::with_capacity(verified.len());
+            for (_, path_buf) in &verified {
+                let ort_cache = cached_ort_mmap_path(path_buf);
+                loaded.push(UIPrivacyDetector::load_with_ort_cache(
+                    path_buf,
+                    Some(&ort_cache),
+                    prefer_directml,
+                )?);
+            }
+            let provider = loaded
+                .first()
+                .map(|d| d.provider_name.clone())
+                .unwrap_or_else(|| "CPU".to_string());
             {
                 let mut det_guard = self
-                    .detector
+                    .detectors
                     .lock()
                     .map_err(|_| anyhow!("detector lock poisoned"))?;
-                *det_guard = Some(det);
+                *det_guard = loaded;
             }
             if let Ok(mut inner) = self.inner.lock() {
-                inner.verified_model = Some((model_id.to_string(), path_buf));
+                inner.verified_models = verified;
                 inner.detector_loaded = true;
                 inner.active_provider = provider.clone();
                 inner.last_infer_at = Some(Instant::now());
                 inner.status_error = None;
                 inner.download_message = None;
-                inner.config.selected_model = model_id.to_string();
+                inner.config.selected_model = primary_id;
                 let _ = save_config(&inner.config);
             }
             Ok(provider)
         } else {
-            // Drop any previously loaded session so switching model/provider immediately frees RAM/VRAM
             {
                 let mut det_guard = self
-                    .detector
+                    .detectors
                     .lock()
                     .map_err(|_| anyhow!("detector lock poisoned"))?;
-                *det_guard = None;
+                det_guard.clear();
             }
             if let Ok(mut inner) = self.inner.lock() {
-                inner.verified_model = Some((model_id.to_string(), path_buf));
+                inner.verified_models = verified;
                 inner.detector_loaded = false;
                 inner.active_provider = if prefer_directml {
                     format!("DirectML {}", crate::i18n::tr().provider_standby)
@@ -273,7 +284,7 @@ impl AppState {
                 inner.last_infer_at = None;
                 inner.status_error = None;
                 inner.download_message = None;
-                inner.config.selected_model = model_id.to_string();
+                inner.config.selected_model = primary_id;
                 let _ = save_config(&inner.config);
             }
             trim_process_memory();
@@ -281,7 +292,7 @@ impl AppState {
         }
     }
 
-    /// Release ONNX session & trim process working set if idle longer than `idle_unload_secs`.
+    /// Release ONNX sessions & trim process working set if idle longer than `idle_unload_secs`.
     pub fn unload_if_idle(&self) -> bool {
         let should_unload = {
             let inner = self.inner.lock().unwrap();
@@ -300,9 +311,9 @@ impl AppState {
         }
 
         // Acquire detector lock only if idle (never block active inference)
-        if let Ok(mut det_guard) = self.detector.try_lock() {
-            if det_guard.is_some() {
-                *det_guard = None;
+        if let Ok(mut det_guard) = self.detectors.try_lock() {
+            if !det_guard.is_empty() {
+                det_guard.clear();
                 drop(det_guard);
                 if let Ok(mut inner) = self.inner.lock() {
                     inner.detector_loaded = false;
@@ -323,9 +334,9 @@ impl AppState {
         let inner = self.inner.lock().unwrap();
         TraySnapshot {
             paused: inner.paused,
-            model_ready: inner.verified_model.is_some(),
+            model_ready: !inner.verified_models.is_empty(),
             detector_loaded: inner.detector_loaded,
-            active_model_id: inner.verified_model.as_ref().map(|(id, _)| id.clone()),
+            active_model_id: inner.verified_models.first().map(|(id, _)| id.clone()),
             active_provider: inner.active_provider.clone(),
             status_error: inner.status_error.clone(),
             download_message: inner.download_message.clone(),
@@ -422,7 +433,7 @@ impl AppState {
     }
 
     pub fn handle_clipboard_update(&self, seq: u32) -> WatchOutcome {
-        let (cfg, verified_model) = {
+        let (cfg, verified_models) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.paused {
                 inner.last_seq = Some(seq);
@@ -432,7 +443,7 @@ impl AppState {
                 return WatchOutcome::Ignored;
             }
             inner.last_seq = Some(seq);
-            (inner.config.clone(), inner.verified_model.clone())
+            (inner.config.clone(), inner.verified_models.clone())
         };
 
         let (img, raw_png) = match read_clipboard_image_with_png() {
@@ -474,7 +485,7 @@ impl AppState {
             raw_png.unwrap_or_else(|| encode_png_bytes(&img).unwrap_or_default());
         drop(img);
 
-        let opts = DetectOptions {
+        let per_model_opts = DetectOptions {
             conf_thresh: cfg.conf_thresh,
             iou_thresh: 0.45,
             categories: Some(cfg.enabled_category_set()),
@@ -483,53 +494,68 @@ impl AppState {
             } else {
                 Some(cfg.class_thresholds.clone())
             },
-            merge_strips: cfg.merge_strips,
+            merge_strips: false,
         };
 
-        // Lazy-load memory-mapped .ort session on demand if currently unloaded/sleeping
+        // Lazy-load memory-mapped .ort ensemble sessions on demand if currently unloaded/sleeping
         let mut woke_detector = false;
         let (dets, ms) = {
-            let mut det_guard = self.detector.lock().unwrap();
-            if det_guard.is_none() {
-                let Some((_, model_path)) = verified_model else {
+            let mut det_guard = self.detectors.lock().unwrap();
+            if det_guard.is_empty() {
+                if verified_models.is_empty() {
                     return WatchOutcome::Ignored;
-                };
-                let ort_cache = cached_ort_mmap_path(&model_path);
-                match UIPrivacyDetector::load_with_ort_cache(
-                    &model_path,
-                    Some(&ort_cache),
-                    cfg.use_directml,
-                ) {
-                    Ok(loaded) => {
-                        let provider = loaded.provider_name.clone();
-                        *det_guard = Some(loaded);
-                        woke_detector = true;
-                        if let Ok(mut inner) = self.inner.lock() {
-                            inner.detector_loaded = true;
-                            inner.active_provider = provider;
-                            inner.status_error = None;
+                }
+                let mut loaded = Vec::with_capacity(verified_models.len());
+                for (_, model_path) in &verified_models {
+                    let ort_cache = cached_ort_mmap_path(model_path);
+                    match UIPrivacyDetector::load_with_ort_cache(
+                        model_path,
+                        Some(&ort_cache),
+                        cfg.use_directml,
+                    ) {
+                        Ok(d) => loaded.push(d),
+                        Err(err) => {
+                            drop(det_guard);
+                            let mut inner = self.inner.lock().unwrap();
+                            inner.stats.errors += 1;
+                            inner.status_error =
+                                Some(format!("{}: {err}", crate::i18n::tr().err_wakeup_failed));
+                            return WatchOutcome::Error(format!("Lazy ONNX load failed: {err}"));
                         }
+                    }
+                }
+                let provider = loaded
+                    .first()
+                    .map(|d| d.provider_name.clone())
+                    .unwrap_or_else(|| "CPU".to_string());
+                *det_guard = loaded;
+                woke_detector = true;
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.detector_loaded = true;
+                    inner.active_provider = provider;
+                    inner.status_error = None;
+                }
+            }
+
+            let mut all_dets = Vec::new();
+            let mut total_ms = 0.0f64;
+            for det in det_guard.iter_mut() {
+                match det.detect_letterboxed_ref(&lb, w, h, &per_model_opts) {
+                    Ok((mut d, m)) => {
+                        all_dets.append(&mut d);
+                        total_ms += m;
                     }
                     Err(err) => {
                         drop(det_guard);
                         let mut inner = self.inner.lock().unwrap();
                         inner.stats.errors += 1;
-                        inner.status_error =
-                            Some(format!("{}: {err}", crate::i18n::tr().err_wakeup_failed));
-                        return WatchOutcome::Error(format!("Lazy ONNX load failed: {err}"));
+                        return WatchOutcome::Error(format!("ONNX inference failed: {err}"));
                     }
                 }
             }
-            let det = det_guard.as_mut().unwrap();
-            match det.detect_letterboxed(lb, w, h, &opts) {
-                Ok(res) => res,
-                Err(err) => {
-                    drop(det_guard);
-                    let mut inner = self.inner.lock().unwrap();
-                    inner.stats.errors += 1;
-                    return WatchOutcome::Error(format!("ONNX inference failed: {err}"));
-                }
-            }
+            drop(lb);
+            let merged = merge_ensemble_detections(all_dets, 0.45, cfg.merge_strips);
+            (merged, total_ms)
         };
 
         if let Ok(mut inner) = self.inner.lock() {

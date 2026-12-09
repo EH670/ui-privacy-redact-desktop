@@ -31,51 +31,55 @@ fn build_auto_launch() -> Option<auto_launch::AutoLaunch> {
         .ok()
 }
 
-fn spawn_model_loader(
+fn spawn_models_loader(
     rt: &tokio::runtime::Handle,
     state: Arc<AppState>,
     notifier: UiNotifier,
-    model_id: String,
 ) {
     rt.spawn(async move {
-        let Some(entry) = state.model_entry(&model_id) else {
-            state.set_status_error(Some(format!("{} {model_id}", tr().err_unknown_model)));
+        let entries = state.manifest.models.clone();
+        if entries.is_empty() {
+            state.set_status_error(Some(tr().err_unknown_model.to_string()));
             notifier.request_tray_refresh();
             return;
-        };
+        }
 
-        let st_cb = state.clone();
-        let notify_cb = notifier;
-        let path = match download_and_verify_model(&entry, move |prog| {
-            st_cb.set_download_progress(Some(prog));
-            notify_cb.request_tray_refresh();
-        })
-        .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                eprintln!("[ui-privacy-redact] Model download error: {err}");
-                state.set_download_progress(None);
-                state.set_status_error(Some(format!("{}: {err}", tr().err_download_failed)));
-                notifier.request_tray_refresh();
-                return;
-            }
-        };
+        let mut verified = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let st_cb = state.clone();
+            let notify_cb = notifier;
+            let path = match download_and_verify_model(&entry, move |prog| {
+                st_cb.set_download_progress(Some(prog));
+                notify_cb.request_tray_refresh();
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("[ui-privacy-redact] Model download error ({}): {err}", entry.id);
+                    state.set_download_progress(None);
+                    state.set_status_error(Some(format!("{}: {err}", tr().err_download_failed)));
+                    notifier.request_tray_refresh();
+                    return;
+                }
+            };
+            verified.push((entry.id.clone(), path));
+        }
 
         let cfg = state.config();
         let preload = cfg.idle_unload_secs == 0;
         let load_state = state.clone();
-        let load_id = entry.id.clone();
+        let ids: Vec<String> = verified.iter().map(|(id, _)| id.clone()).collect();
         let load_res = tokio::task::spawn_blocking(move || {
-            load_state.register_verified_model(&load_id, &path, cfg.use_directml, preload)
+            load_state.register_verified_models(verified, cfg.use_directml, preload)
         })
         .await;
 
         match load_res {
             Ok(Ok(provider)) => {
                 println!(
-                    "[ui-privacy-redact] Model {} ready ({provider}).",
-                    entry.id
+                    "[ui-privacy-redact] Ensemble {} ready ({provider}).",
+                    ids.join(" + ")
                 );
             }
             Ok(Err(err)) => {
@@ -157,8 +161,7 @@ fn main() {
         .expect("Failed to start Tokio runtime");
     let rt_handle = rt.handle().clone();
 
-    let initial_model = state.selected_model_entry().id;
-    spawn_model_loader(&rt_handle, state.clone(), notifier, initial_model);
+    spawn_models_loader(&rt_handle, state.clone(), notifier);
 
     let worker_state = state.clone();
     let worker_rt = rt_handle.clone();
@@ -262,11 +265,11 @@ fn main() {
                         let _ = worker_state.mutate_config(|c| c.mode = mode);
                         notifier.request_tray_refresh();
                     }
-                    "conf_25" | "conf_32" | "conf_50" => {
+                    "conf_30" | "conf_45" | "conf_60" => {
                         let conf = match id.as_str() {
-                            "conf_25" => 0.25,
-                            "conf_50" => 0.50,
-                            _ => 0.32,
+                            "conf_30" => 0.30,
+                            "conf_60" => 0.60,
+                            _ => 0.45,
                         };
                         let _ = worker_state.mutate_config(|c| c.conf_thresh = conf);
                         notifier.request_tray_refresh();
@@ -276,8 +279,7 @@ fn main() {
                             c.idle_unload_secs = if c.idle_unload_secs > 0 { 0 } else { 180 };
                         });
                         notifier.request_tray_refresh();
-                        let model_id = worker_state.selected_model_entry().id;
-                        spawn_model_loader(&worker_rt, worker_state.clone(), notifier, model_id);
+                        spawn_models_loader(&worker_rt, worker_state.clone(), notifier);
                     }
                     "toggle_exclude_history" => {
                         let _ = worker_state.mutate_config(|c| {

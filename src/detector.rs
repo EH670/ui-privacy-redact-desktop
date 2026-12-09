@@ -9,7 +9,7 @@ use image::{GenericImage, Rgb, RgbImage};
 use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::{Tensor, ValueType};
+use ort::value::{Tensor, TensorRef, ValueType};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -566,6 +566,17 @@ impl UIPrivacyDetector {
         orig_h: u32,
         opts: &DetectOptions,
     ) -> Result<(Vec<Detection>, f64)> {
+        self.detect_letterboxed_ref(&lb, orig_w, orig_h, opts)
+    }
+
+    /// Zero-copy borrowed-tensor detection so multiple ensemble models share a single 10.5 MB letterbox buffer.
+    pub fn detect_letterboxed_ref(
+        &mut self,
+        lb: &LetterboxResult,
+        orig_w: u32,
+        orig_h: u32,
+        opts: &DetectOptions,
+    ) -> Result<(Vec<Detection>, f64)> {
         let mut eff_thresholds: HashMap<&str, f32> = PRIVACY_CLASSES
             .iter()
             .map(|(_, name, _)| (*name, opts.conf_thresh))
@@ -587,8 +598,8 @@ impl UIPrivacyDetector {
         let pad_w = lb.pad_w;
         let pad_h = lb.pad_h;
         let target = lb.target as usize;
-        let tensor = Tensor::from_array(([1usize, 3, target, target], lb.tensor_data.into_boxed_slice()))
-            .map_err(|e| anyhow!("Failed to build input tensor: {e}"))?;
+        let tensor = TensorRef::from_array_view(([1usize, 3, target, target], lb.tensor_data.as_slice()))
+            .map_err(|e| anyhow!("Failed to build input tensor view: {e}"))?;
 
         let (dims, raw_vec) = {
             let outputs = self
@@ -620,6 +631,29 @@ impl UIPrivacyDetector {
 
         Ok((dets, elapsed_ms))
     }
+}
+
+/// Merge detections from multiple complementary models using class-agnostic NMS + optional tab strip merging.
+pub fn merge_ensemble_detections(
+    all_dets: Vec<Detection>,
+    iou_thresh: f32,
+    merge_strips: bool,
+) -> Vec<Detection> {
+    if all_dets.is_empty() {
+        return Vec::new();
+    }
+    let boxes: Vec<[f32; 4]> = all_dets
+        .iter()
+        .map(|d| [d.bbox[0] as f32, d.bbox[1] as f32, d.bbox[2] as f32, d.bbox[3] as f32])
+        .collect();
+    let scores: Vec<f32> = all_dets.iter().map(|d| d.confidence).collect();
+    let keep = nms(&boxes, &scores, iou_thresh);
+    let mut kept: Vec<Detection> = keep.into_iter().map(|i| all_dets[i].clone()).collect();
+    if merge_strips {
+        kept = merge_horizontal_tab_strips(kept, 130, 120, 0.45);
+    }
+    kept.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    kept
 }
 
 #[allow(clippy::too_many_arguments)]

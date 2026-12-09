@@ -18,7 +18,18 @@
       "sha256": "5fd6f14cf6abe9189fc46e99220d506bf58ce698b6b615ecf3eb93a9ca4b7e4f",
       "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_s_int8.onnx",
       "recommended": true,
-      "notes": "Unified high-recall quantized desktop model (12.0 MB, ~82 MB 4K peak, 24/25 red-team, strong real-world OOD generalization)."
+      "notes": "Primary high-recall YOLO11s INT8 detector (strong on ultrawide IDE sidebars & split-screen)."
+    },
+    {
+      "id": "v6_n_int8",
+      "filename": "ui_privacy_v6_n_int8.onnx",
+      "backbone": "YOLO11n INT8",
+      "imgsz": 960,
+      "size_bytes": 4544223,
+      "sha256": "c057a06c9a044230fb52f7196c5d4ce6e5019f5249c82e82135e089a438de47d",
+      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_n_int8.onnx",
+      "recommended": true,
+      "notes": "Complementary YOLO11n INT8 detector (strong on vertical browser tabs & compact UI bars)."
     }
   ]
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::detector::{RedactionMode, PRIVACY_CLASSES};
 use crate::hotkeys::{parse_hotkey, DEFAULT_HOTKEY_PAUSE, DEFAULT_HOTKEY_UNDO};
 
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -63,7 +63,7 @@ impl Default for AppConfig {
             mode: RedactionMode::Blur,
             strength: 16,
             pad: 4,
-            conf_thresh: 0.32,
+            conf_thresh: 0.45,
             class_thresholds: HashMap::new(),
             merge_strips: true,
             min_size: 120,
@@ -150,8 +150,8 @@ pub fn load_config() -> AppConfig {
         .map(AppConfig::sanitized)
         .unwrap_or_default();
     if cfg.config_version < CURRENT_CONFIG_VERSION {
-        if (cfg.conf_thresh - 0.50).abs() < 0.01 {
-            cfg.conf_thresh = 0.32;
+        if (cfg.conf_thresh - 0.50).abs() < 0.01 || (cfg.conf_thresh - 0.32).abs() < 0.01 {
+            cfg.conf_thresh = 0.45;
         }
         cfg.config_version = CURRENT_CONFIG_VERSION;
         let _ = save_config(&cfg);

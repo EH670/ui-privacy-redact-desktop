@@ -189,9 +189,9 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
 
     let conf_sub = Submenu::new(s.menu_sensitivity, true);
     for (val, id, lbl) in [
-        (0.25f32, "conf_25", s.sens_high),
-        (0.32f32, "conf_32", s.sens_standard),
-        (0.50f32, "conf_50", s.sens_strict),
+        (0.30f32, "conf_30", s.sens_high),
+        (0.45f32, "conf_45", s.sens_standard),
+        (0.60f32, "conf_60", s.sens_strict),
     ] {
         let item = CheckMenuItem::with_id(
             id,
