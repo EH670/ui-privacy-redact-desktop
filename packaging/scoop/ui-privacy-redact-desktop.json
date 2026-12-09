@@ -6,7 +6,7 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/EH670/ui-privacy-redact-desktop/releases/download/v0.2.0/ui-privacy-redact-desktop-windows-x64.zip",
-      "hash": "PENDING_RELEASE_SHA256"
+      "hash": "893b51e07f883b631d93a8a9c586d0d4802d6354181923a5ae0bddf1a890ead2"
     }
   },
   "bin": "ui-privacy-redact-desktop.exe",
