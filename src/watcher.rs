@@ -650,7 +650,7 @@ mod tests {
         assert!((clean.class_thresholds["chat_sidebar"] - 0.90).abs() < 1e-6);
         assert_eq!(clean.min_size, 16);
         assert_eq!(clean.categories, vec!["chat_sidebar".to_string()]);
-        assert_eq!(clean.selected_model, "v6_n_int8");
+        assert_eq!(clean.selected_model, "v6_s_int8");
 
         let state = AppState::new(manifest, clean);
         assert!(!state.snapshot().paused);

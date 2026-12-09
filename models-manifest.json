@@ -1,7 +1,7 @@
 {
   "upstream_repo": "EH670/ui-privacy-redact",
   "release_tag": "v0.7.0-beta",
-  "default_model": "v6_n_int8",
+  "default_model": "v6_s_int8",
   "classes": [
     { "id": 0, "name": "chat_sidebar", "color": "#ff5656" },
     { "id": 1, "name": "contact_list", "color": "#40baff" },
@@ -10,15 +10,15 @@
   ],
   "models": [
     {
-      "id": "v6_n_int8",
-      "filename": "ui_privacy_v6_n_int8.onnx",
-      "backbone": "YOLO11n INT8",
+      "id": "v6_s_int8",
+      "filename": "ui_privacy_v6_s_int8.onnx",
+      "backbone": "YOLO11s INT8",
       "imgsz": 960,
-      "size_bytes": 4544223,
-      "sha256": "c057a06c9a044230fb52f7196c5d4ce6e5019f5249c82e82135e089a438de47d",
-      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_n_int8.onnx",
+      "size_bytes": 12532249,
+      "sha256": "5fd6f14cf6abe9189fc46e99220d506bf58ce698b6b615ecf3eb93a9ca4b7e4f",
+      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_s_int8.onnx",
       "recommended": true,
-      "notes": "Unified ultra-low-RAM desktop model (4.3 MB, ~61 MB 900p / ~70 MB 4K peak, 25/25 on 4K HiDPI)."
+      "notes": "Unified high-recall quantized desktop model (12.0 MB, ~82 MB 4K peak, 24/25 red-team, strong real-world OOD generalization)."
     }
   ]
 }

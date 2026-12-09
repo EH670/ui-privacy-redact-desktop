@@ -10,7 +10,7 @@ Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/u
 - **Zero WebView / Ultra-Low Memory**:
   - Single native Rust binary with adaptive dark/light Windows system-tray wireframe icon.
   - **Standby RAM**: ~0.6 MB Private WS / ~3.1 MB Commit (lazy startup + automatic 3-minute idle unload + working-set trim).
-  - **Inference Peak RAM**: **~61 MB (900p) / ~70 MB (4K `3840×2160`) PeakCommit** (`< 86 MB` TotalWS) powered by unified `v6_n_int8` (4.3 MB static `QOperator` INT8 + FP32 Detect head + memory-mapped `.ort` cache + arena-free CPU EP + decoupled in-place redaction).
+  - **Inference Peak RAM**: **~81.5 MB PeakCommit** (`< 98 MB` TotalWS even on 4K `3840×2160`) powered by unified `v6_s_int8` (12.0 MB static `QOperator` INT8 + FP32 Detect head + memory-mapped `.ort` cache + arena-free CPU EP + decoupled in-place redaction).
 - **Zero-polling Win32 clipboard auto-redaction**: `AddClipboardFormatListener` on hidden top-level tool window; directly reads `PNG` / `CF_DIB` / `CF_DIBV5` (bypassing `CF_HDROP` shadowing, zero-reencode raw PNG reuse + direct `GlobalAlloc` `CF_DIB`), runs local ONNX inference, and writes dual-format `CF_DIB` + `PNG` back seamlessly.
 - **Anti-loop & privacy safety net**:
   - Sequence number + 32-entry SHA-256 content-hash ring buffer
