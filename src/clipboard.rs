@@ -18,10 +18,7 @@ pub enum AppEvent {
     Menu(String),
 }
 
-/// Encode RGB image directly as Win32 24-bit bottom-up `CF_DIB` payload in a single allocation
-/// (no intermediate `BITMAPFILEHEADER` + slice copy, cutting 4K clipboard write peak RAM in half).
-pub fn encode_dib_bytes(img: &RgbImage) -> Result<Vec<u8>> {
-    let (w, h) = img.dimensions();
+fn dib_layout(w: u32, h: u32) -> Result<(usize, usize, usize, usize)> {
     if w == 0 || h == 0 {
         return Err(anyhow!("Cannot encode empty image as CF_DIB"));
     }
@@ -31,41 +28,67 @@ pub fn encode_dib_bytes(img: &RgbImage) -> Result<Vec<u8>> {
         .checked_mul(3)
         .ok_or_else(|| anyhow!("Image width overflow"))?;
     let stride = (row_bytes + 3) & !3;
-    let pad = stride - row_bytes;
     let image_size = stride
         .checked_mul(h_usize)
         .ok_or_else(|| anyhow!("Image size overflow"))?;
     let total = 40usize
         .checked_add(image_size)
         .ok_or_else(|| anyhow!("CF_DIB buffer size overflow"))?;
+    Ok((row_bytes, stride, image_size, total))
+}
 
-    let mut dib = Vec::with_capacity(total);
+/// Write a 24-bit bottom-up `CF_DIB` (`BITMAPINFOHEADER` + BGR rows) directly into a
+/// pre-allocated destination slice (shared by `encode_dib_bytes` and zero-copy Win32 `GlobalAlloc`).
+pub fn write_dib_into_slice(img: &RgbImage, dst: &mut [u8]) -> Result<()> {
+    let (w, h) = img.dimensions();
+    let (row_bytes, stride, image_size, total) = dib_layout(w, h)?;
+    if dst.len() < total {
+        return Err(anyhow!(
+            "CF_DIB destination buffer too small ({} < {total})",
+            dst.len()
+        ));
+    }
+
     // BITMAPINFOHEADER (40 bytes)
-    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
-    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
-    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
-    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    dib.extend_from_slice(&24u16.to_le_bytes()); // biBitCount
-    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
-    dib.extend_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
-    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
-    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
-    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
-    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    dst[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    dst[4..8].copy_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dst[8..12].copy_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dst[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dst[14..16].copy_from_slice(&24u16.to_le_bytes()); // biBitCount
+    dst[16..20].copy_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dst[20..24].copy_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
+    dst[24..28].copy_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dst[28..32].copy_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dst[32..36].copy_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dst[36..40].copy_from_slice(&0u32.to_le_bytes()); // biClrImportant
 
     let raw = img.as_raw();
-    let pad_zeros = [0u8; 3];
+    let h_usize = h as usize;
+    let pad = stride - row_bytes;
+    let mut out_off = 40usize;
     for y in (0..h_usize).rev() {
-        let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        for px in row.chunks_exact(3) {
-            dib.push(px[2]); // B
-            dib.push(px[1]); // G
-            dib.push(px[0]); // R
+        let src_row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        let dst_row = &mut dst[out_off..out_off + stride];
+        for (src_px, dst_px) in src_row.chunks_exact(3).zip(dst_row[..row_bytes].chunks_exact_mut(3))
+        {
+            dst_px[0] = src_px[2]; // B
+            dst_px[1] = src_px[1]; // G
+            dst_px[2] = src_px[0]; // R
         }
         if pad > 0 {
-            dib.extend_from_slice(&pad_zeros[..pad]);
+            dst_row[row_bytes..stride].fill(0);
         }
+        out_off += stride;
     }
+    Ok(())
+}
+
+/// Encode RGB image as Win32 24-bit bottom-up `CF_DIB` payload in a single allocation.
+pub fn encode_dib_bytes(img: &RgbImage) -> Result<Vec<u8>> {
+    let (w, h) = img.dimensions();
+    let (_, _, _, total) = dib_layout(w, h)?;
+    let mut dib = vec![0u8; total];
+    write_dib_into_slice(img, &mut dib)?;
     Ok(dib)
 }
 
@@ -373,34 +396,78 @@ mod platform {
         Ok(read_clipboard_image_with_png()?.map(|(img, _)| img))
     }
 
+    struct GlobalGuard(*mut c_void);
+
+    impl GlobalGuard {
+        fn into_raw(mut self) -> *mut c_void {
+            let h = self.0;
+            self.0 = null_mut();
+            h
+        }
+    }
+
+    impl Drop for GlobalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    GlobalFree(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
     fn alloc_global(payload: &[u8]) -> Result<*mut c_void> {
         let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, payload.len()) };
         if hmem.is_null() {
             return Err(anyhow!("Win32 GlobalAlloc failed"));
         }
+        let guard = GlobalGuard(hmem);
         let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
-            unsafe {
-                GlobalFree(hmem);
-            }
             return Err(anyhow!("Win32 GlobalLock failed"));
         }
         unsafe {
             std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr as *mut u8, payload.len());
             GlobalUnlock(hmem);
         }
-        Ok(hmem)
+        Ok(guard.into_raw())
+    }
+
+    /// Encode `CF_DIB` directly into a Win32 `GlobalAlloc` block, eliminating the 25 MB
+    /// intermediate `Vec<u8>` copy on 4K (`3840x2160`) clipboard writes.
+    fn alloc_dib_global(img: &RgbImage) -> Result<GlobalGuard> {
+        let (w, h) = img.dimensions();
+        let (_, _, _, total) = dib_layout(w, h)?;
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total) };
+        if hmem.is_null() {
+            return Err(anyhow!("Win32 GlobalAlloc(CF_DIB) failed"));
+        }
+        let guard = GlobalGuard(hmem);
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            return Err(anyhow!("Win32 GlobalLock(CF_DIB) failed"));
+        }
+        let res = {
+            let dst = unsafe { std::slice::from_raw_parts_mut(ptr as *mut u8, total) };
+            write_dib_into_slice(img, dst)
+        };
+        unsafe {
+            GlobalUnlock(hmem);
+        }
+        res?;
+        Ok(guard)
     }
 
     /// Write both `CF_DIB` and `PNG` atomically in one `OpenClipboard` / `EmptyClipboard` transaction.
-    /// Reuses `pre_encoded_png` when provided (zero duplicate PNG encode on undo toggle); otherwise
-    /// encodes PNG once and returns it alongside the new clipboard sequence number.
+    /// Encodes `CF_DIB` straight into `GlobalAlloc` (zero intermediate `Vec<u8>`) and reuses
+    /// `pre_encoded_png` when provided (zero duplicate PNG encode on undo toggle).
     pub fn write_clipboard_image_with_png(
         img: &RgbImage,
         pre_encoded_png: Option<&[u8]>,
         exclude_history: bool,
     ) -> Result<(u32, Vec<u8>)> {
-        let dib_bytes = encode_dib_bytes(img)?;
+        let dib_guard = alloc_dib_global(img)?;
         let owned_png = if pre_encoded_png.is_some() {
             Vec::new()
         } else {
@@ -415,7 +482,7 @@ mod platform {
                 return Err(anyhow!("Win32 EmptyClipboard failed"));
             }
 
-            let h_dib = alloc_global(&dib_bytes)?;
+            let h_dib = dib_guard.into_raw();
             if unsafe { SetClipboardData(CF_DIB, h_dib) }.is_null() {
                 unsafe {
                     GlobalFree(h_dib);
