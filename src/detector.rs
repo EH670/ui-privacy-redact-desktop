@@ -1059,4 +1059,43 @@ mod tests {
         drop(mmap_detector);
         let _ = std::fs::remove_file(&tmp_ort);
     }
+
+    #[test]
+    fn test_int8_models_ort_mmap_parity() {
+        let root = upstream_repo_root();
+        let samples_dir = root.join("web").join("samples");
+        if !samples_dir.is_dir() {
+            return;
+        }
+        let ide_img = image::open(samples_dir.join("sample_ai_ide.png")).unwrap().to_rgb8();
+        let tabs_img = image::open(samples_dir.join("sample_chrome_tabs.png")).unwrap().to_rgb8();
+        let opts = DetectOptions::default();
+
+        for filename in ["ui_privacy_v6_n_int8.onnx", "ui_privacy_v6_s_int8.onnx"] {
+            let model_path = root.join("models").join(filename);
+            if !model_path.is_file() {
+                continue;
+            }
+            let tmp_ort = std::env::temp_dir().join(format!(
+                "ui_privacy_test_{}_{}.opt2.ort",
+                filename.trim_end_matches(".onnx"),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&tmp_ort);
+            let mut det = UIPrivacyDetector::load_with_ort_cache(&model_path, Some(&tmp_ort), false)
+                .expect("Failed to load INT8 .ort mmap session");
+            assert!(tmp_ort.is_file());
+            assert_eq!(det.provider_name, "CPU");
+
+            let (ide_dets, ide_ms) = det.detect(&ide_img, &opts).unwrap();
+            let (tabs_dets, tabs_ms) = det.detect(&tabs_img, &opts).unwrap();
+            println!("{filename} mmap: ide={ide_ms:.1}ms ({} dets) tabs={tabs_ms:.1}ms ({} dets)", ide_dets.len(), tabs_dets.len());
+            assert_eq!(ide_dets.len(), 2);
+            assert_eq!(tabs_dets.len(), 1);
+            assert_eq!(tabs_dets[0].category, "browser_tabs");
+
+            drop(det);
+            let _ = std::fs::remove_file(&tmp_ort);
+        }
+    }
 }

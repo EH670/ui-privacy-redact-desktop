@@ -1,7 +1,7 @@
 {
   "upstream_repo": "EH670/ui-privacy-redact",
   "release_tag": "v0.7.0-beta",
-  "default_model": "v6_s",
+  "default_model": "v6_n_int8",
   "classes": [
     { "id": 0, "name": "chat_sidebar", "color": "#ff5656" },
     { "id": 1, "name": "contact_list", "color": "#40baff" },
@@ -10,26 +10,48 @@
   ],
   "models": [
     {
-      "id": "v6_s",
-      "filename": "ui_privacy_v6_s.onnx",
-      "backbone": "YOLO11s",
+      "id": "v6_n_int8",
+      "filename": "ui_privacy_v6_n_int8.onnx",
+      "backbone": "YOLO11n INT8",
       "imgsz": 960,
-      "size_bytes": 38142981,
-      "sha256": "2cc83f5a6283729693f178e42e35d799dfb4aca83e5695a1a4ce43b3e782cf67",
-      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_s.onnx",
+      "size_bytes": 4544223,
+      "sha256": "c057a06c9a044230fb52f7196c5d4ce6e5019f5249c82e82135e089a438de47d",
+      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_n_int8.onnx",
       "recommended": true,
-      "notes": "Default desktop model. Best recall on ultrawide split-screen & embedded browser topbars (~90 ms CPU / ~20 ms DirectML)."
+      "notes": "Default ultra-low-RAM desktop model (4.3 MB, ~70 MB 4K peak / ~61 MB 900p peak, 25/25 on 4K HiDPI)."
+    },
+    {
+      "id": "v6_s_int8",
+      "filename": "ui_privacy_v6_s_int8.onnx",
+      "backbone": "YOLO11s INT8",
+      "imgsz": 960,
+      "size_bytes": 12532249,
+      "sha256": "5fd6f14cf6abe9189fc46e99220d506bf58ce698b6b615ecf3eb93a9ca4b7e4f",
+      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_s_int8.onnx",
+      "recommended": false,
+      "notes": "High-recall quantized tier (12.0 MB, ~82 MB 4K peak, 24/25 red-team)."
     },
     {
       "id": "v6_n",
       "filename": "ui_privacy_v6_n.onnx",
-      "backbone": "YOLO11n",
+      "backbone": "YOLO11n FP32",
       "imgsz": 960,
       "size_bytes": 10876365,
       "sha256": "2e630d6a9683c59f6dd2354447b793877d047023687fd78964aaebb8b0bf9f3d",
       "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_n.onnx",
       "recommended": false,
-      "notes": "Compact fast tier (10.4 MB, ~55 ms CPU)."
+      "notes": "Compact FP32 tier (10.4 MB, ~93 MB peak CPU or DirectML GPU)."
+    },
+    {
+      "id": "v6_s",
+      "filename": "ui_privacy_v6_s.onnx",
+      "backbone": "YOLO11s FP32",
+      "imgsz": 960,
+      "size_bytes": 38142981,
+      "sha256": "2cc83f5a6283729693f178e42e35d799dfb4aca83e5695a1a4ce43b3e782cf67",
+      "url": "https://github.com/EH670/ui-privacy-redact/releases/download/v0.7.0-beta/ui_privacy_v6_s.onnx",
+      "recommended": false,
+      "notes": "Full FP32 reference model (36.4 MB, ~158 MB CPU / ~20 ms DirectML GPU)."
     }
   ]
 }

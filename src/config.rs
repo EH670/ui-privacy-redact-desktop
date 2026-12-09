@@ -50,7 +50,7 @@ impl Default for AppConfig {
                 .iter()
                 .map(|(_, name, _)| (*name).to_string())
                 .collect(),
-            selected_model: "v6_n".to_string(),
+            selected_model: "v6_n_int8".to_string(),
             use_directml: false,
             beep_on_redact: false,
             show_toast: true,
@@ -80,7 +80,7 @@ impl AppConfig {
             }
         });
         if self.selected_model.trim().is_empty() {
-            self.selected_model = "v6_n".to_string();
+            self.selected_model = "v6_n_int8".to_string();
         }
         self.hotkey_undo = match parse_hotkey(&self.hotkey_undo) {
             Ok(Some(hk)) => hk.to_canonical_string(),

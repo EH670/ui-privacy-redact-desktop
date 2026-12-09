@@ -221,7 +221,7 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         let mb = m.size_bytes as f64 / (1024.0 * 1024.0);
         let item = CheckMenuItem::with_id(
             format!("model_{}", m.id),
-            format!("模型：{} ({}, {:.0} MB)", m.id, m.backbone, mb),
+            format!("模型：{} ({}, {:.1} MB)", m.id, m.backbone, mb),
             true,
             active,
             None,

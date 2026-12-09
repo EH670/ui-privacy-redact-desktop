@@ -240,8 +240,8 @@ mod tests {
     #[test]
     fn test_manifest_parses_and_verifies_upstream_models() {
         let manifest = load_manifest().expect("embedded manifest must parse");
-        assert_eq!(manifest.default_model, "v6_s");
-        assert_eq!(manifest.models.len(), 2);
+        assert_eq!(manifest.default_model, "v6_n_int8");
+        assert_eq!(manifest.models.len(), 4);
         assert_eq!(manifest.classes.len(), 4);
 
         for model in &manifest.models {
