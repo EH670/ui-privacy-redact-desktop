@@ -1,0 +1,51 @@
+name: Detection Miss / False Positive
+description: Report a screenshot where a privacy region was missed or wrongly redacted
+title: "[Detection] "
+labels: ["detection"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please manually censor any real sensitive text/usernames before uploading screenshots.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Issue type
+      options:
+        - Missed privacy region (False Negative)
+        - Redacted a non-sensitive area (False Positive)
+        - Partial / clipped redaction box
+    validations:
+      required: true
+  - type: input
+    id: app_name
+    attributes:
+      label: Target application & layout
+      placeholder: e.g. Microsoft Edge (vertical tabs, dark mode) / VS Code / WeChat
+    validations:
+      required: true
+  - type: input
+    id: display
+    attributes:
+      label: Screenshot resolution & Windows DPI scaling
+      placeholder: e.g. 2560x1440 @ 125%, or 3840x2160 @ 150%
+    validations:
+      required: true
+  - type: dropdown
+    id: sensitivity
+    attributes:
+      label: Sensitivity setting in tray menu
+      options:
+        - Standard (0.45)
+        - High (0.30)
+        - Strict (0.60)
+        - Custom config.json
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Screenshot & details
+      description: Paste or attach an anonymized screenshot and mark which region was missed or wrongly blurred.
+    validations:
+      required: true

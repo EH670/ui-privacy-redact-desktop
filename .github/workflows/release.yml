@@ -32,7 +32,7 @@ jobs:
           if (Test-Path "target\release\DirectML.dll") {
             Copy-Item "target\release\DirectML.dll" $stage
           }
-          Copy-Item "models-manifest.json", "README.md", "LICENSE" $stage
+          Copy-Item "models-manifest.json", "README.md", "README.zh-CN.md", "LICENSE" $stage
           $zip = "ui-privacy-redact-desktop-windows-x64.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()

@@ -1,0 +1,31 @@
+name: Bug Report
+description: Report a crash, clipboard issue, hotkey conflict, or autostart bug
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: App version & Windows build
+      placeholder: e.g. v0.2.0 / Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: screenshot_tool
+    attributes:
+      label: Screenshot tool used (if clipboard-related)
+      placeholder: e.g. Win+Shift+S / Snipaste / PixPin / WeChat
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Describe what happened vs. what you expected.
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Environment
+      options:
+        - label: Running with Administrator privileges ("Active · Admin")
+        - label: Target paste window runs as Administrator

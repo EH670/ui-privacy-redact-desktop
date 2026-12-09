@@ -1,0 +1,32 @@
+{
+  "version": "0.2.0",
+  "description": "Pure-Rust, zero-WebView, 100% offline Windows system-tray utility for automatic screenshot privacy redaction",
+  "homepage": "https://github.com/EH670/ui-privacy-redact-desktop",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/EH670/ui-privacy-redact-desktop/releases/download/v0.2.0/ui-privacy-redact-desktop-windows-x64.zip",
+      "hash": "PENDING_RELEASE_SHA256"
+    }
+  },
+  "bin": "ui-privacy-redact-desktop.exe",
+  "shortcuts": [
+    [
+      "ui-privacy-redact-desktop.exe",
+      "UI Privacy Redact"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/EH670/ui-privacy-redact-desktop"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/EH670/ui-privacy-redact-desktop/releases/download/v$version/ui-privacy-redact-desktop-windows-x64.zip",
+        "hash": {
+          "url": "$baseurl/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}

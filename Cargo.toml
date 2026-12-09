@@ -1,6 +1,6 @@
 [package]
 name = "ui-privacy-redact-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight pure-Rust Windows system-tray auto-redactor for screenshots"
 authors = ["EH670"]
 edition = "2021"
