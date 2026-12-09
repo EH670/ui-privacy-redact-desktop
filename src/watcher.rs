@@ -4,12 +4,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use image::{ImageFormat, RgbImage};
+use image::{imageops, GenericImage, ImageFormat, RgbImage};
 use sha2::{Digest, Sha256};
 
 use crate::clipboard::{
-    encode_png_bytes, get_clipboard_sequence, play_notify_beep, read_clipboard_image_with_png,
-    trim_process_memory, write_clipboard_image_with_png, HotkeyStatus,
+    encode_png_bytes, finish_clipboard_inflight, get_clipboard_sequence, play_notify_beep,
+    read_clipboard_image_with_png, set_paste_guard_enabled, trim_process_memory,
+    write_clipboard_image_with_png, HotkeyStatus,
 };
 use crate::config::{save_config, AppConfig};
 use crate::detector::{
@@ -19,6 +20,72 @@ use crate::detector::{
 use crate::manifest::{cached_ort_mmap_path, DownloadProgress, ModelEntry, ModelManifest};
 
 const MAX_SEEN_HASHES: usize = 32;
+/// Up to ~4.5 MP (1080p, 1440p, 2560x1600 -> <=13.5 MB RGB), keep `RgbImage` live across
+/// inference to skip redundant PNG encode/re-decode on the critical paste path.
+/// Above this (e.g. 4K 3840x2160 = 8.3 MP / 25 MB), drop before `session.run()` to stay <100 MB.
+const INLINE_IMG_MAX_PIXELS: u64 = 4_500_000;
+
+struct InFlightGuard {
+    seq: u32,
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn new(seq: u32) -> Self {
+        Self {
+            seq,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            finish_clipboard_inflight(self.seq);
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn capture_unredacted_patches(
+    img: &RgbImage,
+    dets: &[Detection],
+    pad: u32,
+) -> Vec<(u32, u32, RgbImage)> {
+    let (w, h) = img.dimensions();
+    let w_i = w as i32;
+    let h_i = h as i32;
+    let pad_i = pad as i32;
+    dets.iter()
+        .filter_map(|d| {
+            let [bx1, by1, bx2, by2] = d.bbox;
+            let x1 = (bx1 - pad_i).clamp(0, w_i) as u32;
+            let y1 = (by1 - pad_i).clamp(0, h_i) as u32;
+            let x2 = (bx2 + pad_i).clamp(0, w_i) as u32;
+            let y2 = (by2 + pad_i).clamp(0, h_i) as u32;
+            if x2 > x1 && y2 > y1 {
+                Some((
+                    x1,
+                    y1,
+                    imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn restore_unredacted_patches(img: &mut RgbImage, patches: Vec<(u32, u32, RgbImage)>) {
+    for (x1, y1, patch) in patches {
+        let _ = img.copy_from(&patch, x1, y1);
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct WatcherStats {
@@ -262,7 +329,9 @@ impl AppState {
                 inner.status_error = None;
                 inner.download_message = None;
                 inner.config.selected_model = primary_id;
+                let paused = inner.paused;
                 let _ = save_config(&inner.config);
+                set_paste_guard_enabled(!paused);
             }
             Ok(provider)
         } else {
@@ -285,7 +354,9 @@ impl AppState {
                 inner.status_error = None;
                 inner.download_message = None;
                 inner.config.selected_model = primary_id;
+                let paused = inner.paused;
                 let _ = save_config(&inner.config);
+                set_paste_guard_enabled(!paused);
             }
             trim_process_memory();
             Ok("Standby".to_string())
@@ -374,6 +445,7 @@ impl AppState {
         if !inner.paused {
             inner.last_seq = Some(get_clipboard_sequence());
         }
+        set_paste_guard_enabled(!inner.paused && !inner.verified_models.is_empty());
         inner.paused
     }
 
@@ -433,6 +505,8 @@ impl AppState {
     }
 
     pub fn handle_clipboard_update(&self, seq: u32) -> WatchOutcome {
+        let mut inflight_guard = InFlightGuard::new(seq);
+
         let (cfg, verified_models) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.paused {
@@ -473,17 +547,23 @@ impl AppState {
             inner.stats.checked += 1;
         }
 
-        // Decouple image memory from ONNX activation peak:
-        // 1. Build 960x960 letterbox tensor + reuse raw clipboard PNG if already present
-        // 2. Drop full-resolution RGB `img` BEFORE `session.run()` executes!
+        // Balance critical-path paste latency vs 4K <100 MB peak RAM:
+        // - <=4.5 MP (1080p/1440p/2560x1600): keep `img` live across inference so we skip
+        //   both pre-inference PNG encode (on DIB sources) and post-inference PNG re-decode.
+        // - >4.5 MP (4K): keep only compressed PNG and drop full-res RGB before `session.run()`.
         let target_imgsz = self
             .model_entry(&cfg.selected_model)
             .map(|m| m.imgsz)
             .unwrap_or(960);
         let lb = letterbox(&img, target_imgsz);
-        let original_png =
-            raw_png.unwrap_or_else(|| encode_png_bytes(&img).unwrap_or_default());
-        drop(img);
+        let keep_inline = (w as u64).saturating_mul(h as u64) <= INLINE_IMG_MAX_PIXELS;
+        let (mut inline_img, mut original_png) = if keep_inline {
+            (Some(img), raw_png.unwrap_or_default())
+        } else {
+            let png = raw_png.unwrap_or_else(|| encode_png_bytes(&img).unwrap_or_default());
+            drop(img);
+            (None, png)
+        };
 
         let per_model_opts = DetectOptions {
             conf_thresh: cfg.conf_thresh,
@@ -564,21 +644,36 @@ impl AppState {
 
         // Zero-detection passthrough: leave clipboard completely untouched!
         if dets.is_empty() {
+            drop(inline_img);
+            inflight_guard.finish();
             let mut inner = self.inner.lock().unwrap();
             inner.stats.clean += 1;
             trim_process_memory();
             return WatchOutcome::Clean { woke_detector };
         }
 
-        // Decode original PNG once and redact strictly IN-PLACE (zero full-image duplicate copy!)
-        let mut img = match image::load_from_memory_with_format(&original_png, ImageFormat::Png) {
-            Ok(d) => d.to_rgb8(),
-            Err(err) => {
-                let mut inner = self.inner.lock().unwrap();
-                inner.stats.errors += 1;
-                return WatchOutcome::Error(format!("Failed to decode buffered original PNG: {err}"));
-            }
+        let mut img = match inline_img.take() {
+            Some(existing) => existing,
+            None => match image::load_from_memory_with_format(&original_png, ImageFormat::Png) {
+                Ok(d) => d.to_rgb8(),
+                Err(err) => {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.stats.errors += 1;
+                    return WatchOutcome::Error(format!(
+                        "Failed to decode buffered original PNG: {err}"
+                    ));
+                }
+            },
         };
+
+        // If clipboard only had CF_DIB (no raw PNG), save only the tiny unredacted box crops
+        // so we can defer full `original_png` encoding until AFTER writing & replaying `Ctrl+V`.
+        let saved_patches = if original_png.is_empty() {
+            capture_unredacted_patches(&img, &dets, cfg.pad)
+        } else {
+            Vec::new()
+        };
+
         redact_image_in_place(&mut img, &dets, cfg.mode, cfg.strength, cfg.pad);
         let redacted_fp = image_fingerprint(&img);
 
@@ -589,21 +684,31 @@ impl AppState {
 
         match write_clipboard_image_with_png(&img, None, false) {
             Ok((new_seq, redacted_png)) => {
-                drop(img);
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.last_seq = Some(new_seq);
-                    if !original_png.is_empty() && !redacted_png.is_empty() {
-                        inner.last_pair = Some(LastRedactionPair {
-                            original_png,
-                            original_fp: fp,
-                            redacted_png,
-                            redacted_fp,
-                            showing_original: false,
-                            managed_seq: new_seq,
-                        });
-                    }
                     inner.stats.redacted += 1;
+                }
+                // Release any deferred `Ctrl+V` IMMEDIATELY once redacted data is on the clipboard,
+                // BEFORE encoding the undo original PNG or trimming process memory.
+                inflight_guard.finish();
+
+                if original_png.is_empty() && !saved_patches.is_empty() {
+                    restore_unredacted_patches(&mut img, saved_patches);
+                    original_png = encode_png_bytes(&img).unwrap_or_default();
+                }
+                drop(img);
+
+                if !original_png.is_empty() && !redacted_png.is_empty() {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.last_pair = Some(LastRedactionPair {
+                        original_png,
+                        original_fp: fp,
+                        redacted_png,
+                        redacted_fp,
+                        showing_original: false,
+                        managed_seq: new_seq,
+                    });
                 }
                 trim_process_memory();
                 if cfg.beep_on_redact {
@@ -715,5 +820,47 @@ mod tests {
 
         assert_eq!(state.toggle_last_redaction(true).unwrap(), None);
         assert!(!state.snapshot().last_showing_original);
+    }
+
+    #[test]
+    fn test_patch_capture_and_restore_roundtrip() {
+        let mut img = RgbImage::new(160, 120);
+        for y in 0..120u32 {
+            for x in 0..160u32 {
+                img.put_pixel(x, y, Rgb([(x * 7 % 256) as u8, (y * 11 % 256) as u8, ((x + y * 3) % 256) as u8]));
+            }
+        }
+        let orig = img.clone();
+        let dets = vec![
+            Detection {
+                class_id: 3,
+                category: "browser_tabs".to_string(),
+                confidence: 0.92,
+                bbox: [0, 10, 150, 42],
+            },
+            Detection {
+                class_id: 3,
+                category: "browser_tabs".to_string(),
+                confidence: 0.94,
+                bbox: [0, 35, 48, 118],
+            },
+        ];
+
+        for mode in [
+            crate::detector::RedactionMode::Blur,
+            crate::detector::RedactionMode::Mosaic,
+            crate::detector::RedactionMode::Solid,
+        ] {
+            let mut work = orig.clone();
+            let patches = capture_unredacted_patches(&work, &dets, 4);
+            redact_image_in_place(&mut work, &dets, mode, 16, 4);
+            assert_ne!(work.as_raw(), orig.as_raw(), "{mode:?} must modify image");
+            restore_unredacted_patches(&mut work, patches);
+            assert_eq!(
+                work.as_raw(),
+                orig.as_raw(),
+                "{mode:?} restore must be bit-for-bit identical to original"
+            );
+        }
     }
 }

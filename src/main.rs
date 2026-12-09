@@ -339,7 +339,7 @@ fn main() {
                     Ok(AppEvent::ClipboardUpdate { mut seq }) => {
                         let mut deferred = Vec::new();
                         loop {
-                            match rx.recv_timeout(Duration::from_millis(35)) {
+                            match rx.recv_timeout(Duration::from_millis(15)) {
                                 Ok(AppEvent::ClipboardUpdate { seq: newer }) => seq = newer,
                                 Ok(other) => deferred.push(other),
                                 Err(RecvTimeoutError::Timeout) => break,

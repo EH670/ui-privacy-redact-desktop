@@ -48,3 +48,12 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3

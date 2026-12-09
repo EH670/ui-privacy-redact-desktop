@@ -134,12 +134,12 @@ pub fn dib_to_bmp_bytes(dib: &[u8]) -> Result<Vec<u8>> {
     Ok(bmp)
 }
 
-/// Fast PNG encoding (`CompressionType::Fast` + `Sub` filter): 3-5x faster than default PNG on
-/// 1080p/4K screenshots while keeping clipboard/undo buffers compact.
+/// Fast PNG encoding (`CompressionType::Fast` + `NoFilter`): ~2x faster than `Sub` filter on
+/// 2.5K/4K screenshots while keeping clipboard/undo buffers compact.
 pub fn encode_png_bytes(img: &RgbImage) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity((img.width() as usize * img.height() as usize) / 2);
     let encoder =
-        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub);
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::NoFilter);
     encoder
         .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgb8)
         .context("Failed to encode PNG")?;
@@ -158,11 +158,11 @@ mod platform {
     use super::*;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
@@ -182,24 +182,30 @@ mod platform {
         RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+        CreateMutexW, GetCurrentProcess, OpenProcess, SetProcessWorkingSetSize,
+        PROCESS_QUERY_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
-        VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, MapVirtualKeyW, RegisterHotKey, SendInput, UnregisterHotKey, INPUT,
+        INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN,
+        VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MB_OK, MSG,
-        WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-        WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+        GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+        KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_OK, MSG, WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE,
+        WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
     };
 
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
+    const VK_V: u16 = 0x56;
     const OPEN_RETRIES: usize = 12;
     const RETRY_DELAY_MS: u64 = 25;
+    /// Hard upper bound for deferring an in-flight `Ctrl+V` so it can never get stuck.
+    const IN_FLIGHT_MAX_MS: u64 = 2500;
 
     const HOTKEY_ID_PAUSE: i32 = 1;
     const HOTKEY_ID_RESTORE: i32 = 2;
@@ -476,47 +482,57 @@ mod platform {
         let png_slice: &[u8] = pre_encoded_png.unwrap_or(&owned_png);
         let cf_png = png_format_id();
 
-        {
-            let _lock = ClipboardLock::open_with_retry()?;
-            if unsafe { EmptyClipboard() } == 0 {
-                return Err(anyhow!("Win32 EmptyClipboard failed"));
-            }
-
-            let h_dib = dib_guard.into_raw();
-            if unsafe { SetClipboardData(CF_DIB, h_dib) }.is_null() {
-                unsafe {
-                    GlobalFree(h_dib);
+        let final_seq = {
+            let _own = OwnWriteGuard::enter();
+            {
+                let _lock = ClipboardLock::open_with_retry()?;
+                if unsafe { EmptyClipboard() } == 0 {
+                    return Err(anyhow!("Win32 EmptyClipboard failed"));
                 }
-                return Err(anyhow!("Win32 SetClipboardData(CF_DIB) failed"));
-            }
 
-            if cf_png != 0 {
-                let h_png = alloc_global(png_slice)?;
-                if unsafe { SetClipboardData(cf_png, h_png) }.is_null() {
+                let h_dib = dib_guard.into_raw();
+                if unsafe { SetClipboardData(CF_DIB, h_dib) }.is_null() {
                     unsafe {
-                        GlobalFree(h_png);
+                        GlobalFree(h_dib);
                     }
-                    return Err(anyhow!("Win32 SetClipboardData(PNG) failed"));
+                    return Err(anyhow!("Win32 SetClipboardData(CF_DIB) failed"));
                 }
-            }
 
-            if exclude_history {
-                let zero_dword = 0u32.to_le_bytes();
-                for fmt in [clipboard_history_format_id(), clipboard_cloud_format_id()] {
-                    if fmt != 0 {
-                        if let Ok(h_flag) = alloc_global(&zero_dword) {
-                            if unsafe { SetClipboardData(fmt, h_flag) }.is_null() {
-                                unsafe {
-                                    GlobalFree(h_flag);
+                if cf_png != 0 {
+                    let h_png = alloc_global(png_slice)?;
+                    if unsafe { SetClipboardData(cf_png, h_png) }.is_null() {
+                        unsafe {
+                            GlobalFree(h_png);
+                        }
+                        return Err(anyhow!("Win32 SetClipboardData(PNG) failed"));
+                    }
+                }
+
+                if exclude_history {
+                    let zero_dword = 0u32.to_le_bytes();
+                    for fmt in [clipboard_history_format_id(), clipboard_cloud_format_id()] {
+                        if fmt != 0 {
+                            if let Ok(h_flag) = alloc_global(&zero_dword) {
+                                if unsafe { SetClipboardData(fmt, h_flag) }.is_null() {
+                                    unsafe {
+                                        GlobalFree(h_flag);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        Ok((get_clipboard_sequence(), owned_png))
+                // Record sequence BEFORE CloseClipboard() fires WM_CLIPBOARDUPDATE
+                LAST_OWN_SEQ.store(get_clipboard_sequence(), Ordering::Release);
+            }
+            // Refresh sequence AFTER CloseClipboard() and BEFORE OWN_WRITE_ACTIVE clears
+            let seq = get_clipboard_sequence();
+            LAST_OWN_SEQ.store(seq, Ordering::Release);
+            seq
+        };
+
+        Ok((final_seq, owned_png))
     }
 
     pub fn write_clipboard_image_with_options(
@@ -539,6 +555,153 @@ mod platform {
     static PAUSE_HELD: AtomicBool = AtomicBool::new(false);
     static LL_HOOK: AtomicUsize = AtomicUsize::new(0);
 
+    // Zero-race in-flight paste guard state:
+    // If a user hits `Ctrl+V` during the brief window while a fresh screenshot is still being
+    // inferred/redacted, we defer that single `Ctrl+V` and replay it the instant redaction writes
+    // back to the clipboard (or finishes clean), preventing premature unredacted pastes.
+    static WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static OWN_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_OWN_SEQ: AtomicU32 = AtomicU32::new(0);
+    static IN_FLIGHT_SEQ: AtomicU32 = AtomicU32::new(0);
+    static IN_FLIGHT_START_MS: AtomicU64 = AtomicU64::new(0);
+    static DEFERRED_PASTE_HWND: AtomicUsize = AtomicUsize::new(0);
+    static SWALLOWED_V_DOWN: AtomicBool = AtomicBool::new(false);
+
+    fn monotonic_ms() -> u64 {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    struct OwnWriteGuard;
+    impl OwnWriteGuard {
+        fn enter() -> Self {
+            OWN_WRITE_ACTIVE.store(true, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for OwnWriteGuard {
+        fn drop(&mut self) {
+            OWN_WRITE_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn clipboard_has_image_fast() -> bool {
+        let cf_png = png_format_id();
+        unsafe {
+            IsClipboardFormatAvailable(CF_DIB) != 0
+                || IsClipboardFormatAvailable(CF_DIBV5) != 0
+                || (cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0)
+        }
+    }
+
+    fn is_redaction_in_flight() -> bool {
+        if IN_FLIGHT_SEQ.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let start = IN_FLIGHT_START_MS.load(Ordering::Acquire);
+        monotonic_ms().saturating_sub(start) < IN_FLIGHT_MAX_MS
+    }
+
+    /// Check UIPI accessibility: if the foreground window runs elevated above us, `SendInput`
+    /// would be blocked by Windows UIPI, so we must NOT swallow its `Ctrl+V`.
+    unsafe fn can_send_input_to_hwnd(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return false;
+        }
+        CloseHandle(hproc);
+        true
+    }
+
+    unsafe fn replay_ctrl_v() {
+        // Abort if user already started pressing another modifier chord
+        if async_key_down(VK_MENU)
+            || async_key_down(VK_SHIFT)
+            || async_key_down(VK_LWIN)
+            || async_key_down(VK_RWIN)
+        {
+            return;
+        }
+        let ctrl_held = async_key_down(VK_CONTROL);
+        let make_kb = |vk: u16, key_up: bool| -> INPUT {
+            let mut inp: INPUT = std::mem::zeroed();
+            inp.r#type = INPUT_KEYBOARD;
+            inp.Anonymous.ki = KEYBDINPUT {
+                wVk: vk,
+                wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
+                dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            inp
+        };
+        if ctrl_held {
+            let inputs = [make_kb(VK_V, false), make_kb(VK_V, true)];
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        } else {
+            let inputs = [
+                make_kb(VK_CONTROL, false),
+                make_kb(VK_V, false),
+                make_kb(VK_V, true),
+                make_kb(VK_CONTROL, true),
+            ];
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    /// Enable/disable the in-flight `Ctrl+V` paste guard (active only when models are ready and not paused).
+    pub fn set_paste_guard_enabled(enabled: bool) {
+        WATCHER_ACTIVE.store(enabled, Ordering::Release);
+        if !enabled {
+            IN_FLIGHT_SEQ.store(0, Ordering::Release);
+            IN_FLIGHT_START_MS.store(0, Ordering::Release);
+            DEFERRED_PASTE_HWND.store(0, Ordering::Release);
+            SWALLOWED_V_DOWN.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Clear in-flight state for `seq` (or any older coalesced sequence) and immediately replay a
+    /// deferred `Ctrl+V` if the user pressed paste in the same foreground window while redaction
+    /// was still running.
+    pub fn finish_clipboard_inflight(seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let cur = IN_FLIGHT_SEQ.load(Ordering::Acquire);
+        if cur != 0 && (seq.wrapping_sub(cur) as i32) >= 0 {
+            if IN_FLIGHT_SEQ
+                .compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                IN_FLIGHT_START_MS.store(0, Ordering::Release);
+                let target_hwnd = DEFERRED_PASTE_HWND.swap(0, Ordering::AcqRel);
+                if target_hwnd != 0 {
+                    unsafe {
+                        if GetForegroundWindow() as usize == target_hwnd {
+                            replay_ctrl_v();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn async_key_down(vk: u16) -> bool {
         unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
     }
@@ -551,8 +714,10 @@ mod platform {
         ctrl == spec.ctrl && alt == spec.alt && shift == spec.shift && win == spec.win
     }
 
-    /// Non-swallowing pass-through low-level keyboard hook for standard shortcuts like `Ctrl+Z`.
-    /// Always calls `CallNextHookEx` so foreground applications never lose Undo/Copy/Paste.
+    /// Low-level keyboard hook serving two purposes:
+    /// 1. Non-swallowing pass-through observer for editing shortcuts like `Ctrl+Z` (undo redaction).
+    /// 2. Zero-race in-flight `Ctrl+V` guard: if the user hits `Ctrl+V` during the brief window
+    ///    while a fresh screenshot is still being redacted, defer and replay it once written back.
     unsafe extern "system" fn ll_keyboard_proc(
         ncode: i32,
         wparam: WPARAM,
@@ -562,8 +727,15 @@ mod platform {
             let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
             let vk = kb.vkCode;
             let msg = wparam as u32;
+            let injected = (kb.flags & LLKHF_INJECTED) != 0;
 
             if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                if !injected
+                    && vk == VK_V as u32
+                    && SWALLOWED_V_DOWN.swap(false, Ordering::SeqCst)
+                {
+                    return 1;
+                }
                 let is_mod = crate::hotkeys::is_modifier_vk(vk);
                 if let Ok(guard) = PASSTHROUGH_UNDO.try_lock() {
                     if is_mod || guard.map(|s| s.vk == vk).unwrap_or(false) {
@@ -576,6 +748,21 @@ mod platform {
                     }
                 }
             } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                if !injected
+                    && vk == VK_V as u32
+                    && async_key_down(VK_CONTROL)
+                    && !async_key_down(VK_MENU)
+                    && !async_key_down(VK_SHIFT)
+                    && !(async_key_down(VK_LWIN) || async_key_down(VK_RWIN))
+                    && is_redaction_in_flight()
+                {
+                    let fg = GetForegroundWindow();
+                    if !fg.is_null() && can_send_input_to_hwnd(fg) {
+                        DEFERRED_PASTE_HWND.store(fg as usize, Ordering::Release);
+                        SWALLOWED_V_DOWN.store(true, Ordering::SeqCst);
+                        return 1;
+                    }
+                }
                 if let Ok(guard) = PASSTHROUGH_UNDO.try_lock() {
                     if let Some(spec) = *guard {
                         if vk == spec.vk && modifiers_match(spec) && !UNDO_HELD.swap(true, Ordering::SeqCst) {
@@ -618,6 +805,7 @@ mod platform {
         }
         UNDO_HELD.store(false, Ordering::SeqCst);
         PAUSE_HELD.store(false, Ordering::SeqCst);
+        SWALLOWED_V_DOWN.store(false, Ordering::SeqCst);
     }
 
     fn ensure_ll_hook_installed() -> bool {
@@ -645,6 +833,20 @@ mod platform {
         match msg {
             WM_CLIPBOARDUPDATE => {
                 let seq = GetClipboardSequenceNumber();
+                if WATCHER_ACTIVE.load(Ordering::Acquire)
+                    && !OWN_WRITE_ACTIVE.load(Ordering::Acquire)
+                    && seq != 0
+                    && seq != LAST_OWN_SEQ.load(Ordering::Acquire)
+                {
+                    if clipboard_has_image_fast() {
+                        IN_FLIGHT_SEQ.store(seq, Ordering::Release);
+                        IN_FLIGHT_START_MS.store(monotonic_ms(), Ordering::Release);
+                    } else {
+                        IN_FLIGHT_SEQ.store(0, Ordering::Release);
+                        IN_FLIGHT_START_MS.store(0, Ordering::Release);
+                        DEFERRED_PASTE_HWND.store(0, Ordering::Release);
+                    }
+                }
                 if let Some(slot) = EVENT_TX.get() {
                     if let Ok(guard) = slot.lock() {
                         if let Some(tx) = guard.as_ref() {
@@ -861,11 +1063,10 @@ mod platform {
                 None => true,
             };
 
-            let hook_ok = if need_hook {
-                ensure_ll_hook_installed()
-            } else {
-                true
-            };
+            // Always install the low-level keyboard hook so the in-flight `Ctrl+V` paste guard
+            // works even when the user remaps undo/pause away from pass-through chords.
+            let _ = need_hook;
+            let hook_ok = ensure_ll_hook_installed();
 
             HotkeyStatus {
                 pause: pause_ok && (!pause.map(is_passthrough_editing_shortcut).unwrap_or(false) || hook_ok),
@@ -963,6 +1164,8 @@ mod platform {
     pub fn is_system_light_taskbar() -> bool {
         false
     }
+    pub fn set_paste_guard_enabled(_enabled: bool) {}
+    pub fn finish_clipboard_inflight(_seq: u32) {}
     pub fn get_clipboard_sequence() -> u32 {
         0
     }
@@ -992,10 +1195,10 @@ mod platform {
 }
 
 pub use platform::{
-    get_clipboard_sequence, is_system_light_taskbar, play_notify_beep, read_clipboard_image,
-    read_clipboard_image_with_png, trim_process_memory, write_clipboard_image,
-    write_clipboard_image_with_options, write_clipboard_image_with_png, MessageWindow,
-    SingleInstanceGuard, UiNotifier,
+    finish_clipboard_inflight, get_clipboard_sequence, is_system_light_taskbar, play_notify_beep,
+    read_clipboard_image, read_clipboard_image_with_png, set_paste_guard_enabled,
+    trim_process_memory, write_clipboard_image, write_clipboard_image_with_options,
+    write_clipboard_image_with_png, MessageWindow, SingleInstanceGuard, UiNotifier,
 };
 
 #[cfg(test)]
