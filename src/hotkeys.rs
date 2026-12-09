@@ -275,35 +275,41 @@ pub struct HotkeyDialogResult {
 mod dialog {
     use super::*;
     use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetDC, GetDeviceCaps, GetSysColorBrush, ReleaseDC, SetBkMode,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH,
-        FF_DONTCARE, FW_NORMAL, HFONT, LOGPIXELSX, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+        GetDeviceCaps, GetStockObject, InvalidateRect, LineTo, MoveToEx, ReleaseDC, RoundRect,
+        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_SINGLELINE,
+        DT_VCENTER, DT_WORDBREAK, FF_SWISS, HFONT, LOGPIXELSX, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+        PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
+        VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, IsWindow, LoadCursorW, MessageBoxW, RegisterClassExW, SendMessageW,
-        SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, BS_DEFPUSHBUTTON,
-        BS_PUSHBUTTON, IDC_ARROW, MB_ICONWARNING, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-        WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_SETFONT,
-        WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST,
-        WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetClientRect, GetMessageW, GetSystemMetrics, IsWindow, LoadCursorW, RegisterClassExW,
+        SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage, IDC_ARROW, IDC_HAND, MSG,
+        SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE,
+        WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
     };
 
-    const ID_BTN_UNDO_REC: usize = 101;
-    const ID_BTN_UNDO_CLR: usize = 102;
-    const ID_BTN_PAUSE_REC: usize = 103;
-    const ID_BTN_PAUSE_CLR: usize = 104;
-    const ID_BTN_RESET: usize = 105;
-    const ID_BTN_SAVE: usize = 106;
-    const ID_BTN_CANCEL: usize = 107;
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const CLIENT_W_96: i32 = 520;
+    const CLIENT_H_96: i32 = 340;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Slot {
@@ -311,13 +317,135 @@ mod dialog {
         Pause,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ControlId {
+        UndoRec,
+        UndoClr,
+        PauseRec,
+        PauseClr,
+        Reset,
+        Cancel,
+        Save,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Palette {
+        bg: u32,
+        card_bg: u32,
+        card_border: u32,
+        divider: u32,
+        text_primary: u32,
+        text_secondary: u32,
+        text_muted: u32,
+        accent: u32,
+        accent_hover: u32,
+        accent_pressed: u32,
+        accent_text: u32,
+        input_bg: u32,
+        input_hover: u32,
+        input_border: u32,
+        input_hover_border: u32,
+        input_rec_bg: u32,
+        input_rec_border: u32,
+        input_rec_text: u32,
+        btn_bg: u32,
+        btn_hover: u32,
+        btn_pressed: u32,
+        btn_border: u32,
+        btn_text: u32,
+        info_bg: u32,
+        info_border: u32,
+        info_text: u32,
+        err_bg: u32,
+        err_border: u32,
+        err_text: u32,
+    }
+
+    #[inline]
+    const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
+
+    fn palette(light: bool) -> Palette {
+        if light {
+            Palette {
+                bg: rgb(243, 245, 249),
+                card_bg: rgb(255, 255, 255),
+                card_border: rgb(222, 227, 236),
+                divider: rgb(235, 238, 244),
+                text_primary: rgb(17, 24, 39),
+                text_secondary: rgb(75, 85, 99),
+                text_muted: rgb(148, 163, 184),
+                accent: rgb(5, 150, 105),
+                accent_hover: rgb(4, 120, 87),
+                accent_pressed: rgb(6, 95, 70),
+                accent_text: rgb(255, 255, 255),
+                input_bg: rgb(248, 250, 252),
+                input_hover: rgb(241, 245, 249),
+                input_border: rgb(203, 213, 225),
+                input_hover_border: rgb(148, 163, 184),
+                input_rec_bg: rgb(236, 253, 245),
+                input_rec_border: rgb(5, 150, 105),
+                input_rec_text: rgb(4, 120, 87),
+                btn_bg: rgb(255, 255, 255),
+                btn_hover: rgb(243, 244, 246),
+                btn_pressed: rgb(229, 231, 235),
+                btn_border: rgb(209, 213, 219),
+                btn_text: rgb(31, 41, 55),
+                info_bg: rgb(239, 246, 255),
+                info_border: rgb(191, 219, 254),
+                info_text: rgb(29, 78, 216),
+                err_bg: rgb(254, 242, 242),
+                err_border: rgb(248, 113, 113),
+                err_text: rgb(185, 28, 28),
+            }
+        } else {
+            Palette {
+                bg: rgb(23, 25, 31),
+                card_bg: rgb(31, 34, 42),
+                card_border: rgb(46, 51, 64),
+                divider: rgb(43, 48, 60),
+                text_primary: rgb(243, 244, 246),
+                text_secondary: rgb(156, 163, 175),
+                text_muted: rgb(107, 114, 128),
+                accent: rgb(16, 185, 129),
+                accent_hover: rgb(5, 150, 105),
+                accent_pressed: rgb(4, 120, 87),
+                accent_text: rgb(255, 255, 255),
+                input_bg: rgb(19, 21, 27),
+                input_hover: rgb(25, 28, 36),
+                input_border: rgb(50, 56, 70),
+                input_hover_border: rgb(78, 88, 110),
+                input_rec_bg: rgb(16, 40, 33),
+                input_rec_border: rgb(16, 185, 129),
+                input_rec_text: rgb(52, 211, 153),
+                btn_bg: rgb(38, 42, 52),
+                btn_hover: rgb(49, 55, 69),
+                btn_pressed: rgb(31, 35, 44),
+                btn_border: rgb(58, 65, 82),
+                btn_text: rgb(229, 231, 235),
+                info_bg: rgb(25, 34, 48),
+                info_border: rgb(42, 56, 78),
+                info_text: rgb(147, 197, 253),
+                err_bg: rgb(47, 25, 30),
+                err_border: rgb(239, 68, 68),
+                err_text: rgb(252, 165, 165),
+            }
+        }
+    }
+
     struct DialogState {
         hwnd: HWND,
-        btn_undo: HWND,
-        btn_pause: HWND,
+        dpi: i32,
+        light_theme: bool,
         undo_val: String,
         pause_val: String,
         recording: Option<Slot>,
+        hovered: Option<ControlId>,
+        pressed: Option<ControlId>,
+        tracking_mouse: bool,
+        error_msg: Option<String>,
+        save_requested: bool,
         confirmed: bool,
         closed: bool,
     }
@@ -330,38 +458,452 @@ mod dialog {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn display_binding(val: &str) -> String {
+    fn is_apps_light_theme() -> bool {
+        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value_name = wide_null("AppsUseLightTheme");
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut val as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        status == 0 && val != 0
+    }
+
+    /// Apply Windows 10/11 native dark title bar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) & rounded corners.
+    unsafe fn apply_dwm_chrome(hwnd: HWND, light_theme: bool) {
+        let lib_name = wide_null("dwmapi.dll");
+        let hmod = LoadLibraryW(lib_name.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(hmod, b"DwmSetWindowAttribute\0".as_ptr());
+        if let Some(func) = proc {
+            type DwmSetAttrFn =
+                unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+            let dwm_set: DwmSetAttrFn = std::mem::transmute(func);
+            let dark_val: i32 = if light_theme { 0 } else { 1 };
+            // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 2004+ / Win11), 19 = older Win10 fallback
+            let _ = dwm_set(hwnd, 20, (&dark_val as *const i32).cast(), 4);
+            let _ = dwm_set(hwnd, 19, (&dark_val as *const i32).cast(), 4);
+            // 33 = DWMWA_WINDOW_CORNER_PREFERENCE, 2 = DWMWCP_ROUND
+            let corner: u32 = 2;
+            let _ = dwm_set(hwnd, 33, (&corner as *const u32).cast(), 4);
+        }
+        FreeLibrary(hmod);
+    }
+
+    #[inline]
+    fn sc(px_at_96: i32, dpi: i32) -> i32 {
+        (px_at_96 * dpi + 48) / 96
+    }
+
+    #[inline]
+    fn rect(x: i32, y: i32, w: i32, h: i32, dpi: i32) -> RECT {
+        RECT {
+            left: sc(x, dpi),
+            top: sc(y, dpi),
+            right: sc(x + w, dpi),
+            bottom: sc(y + h, dpi),
+        }
+    }
+
+    #[inline]
+    fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    fn control_rect(id: ControlId, dpi: i32) -> RECT {
+        match id {
+            ControlId::UndoRec => rect(232, 92, 198, 36, dpi),
+            ControlId::UndoClr => rect(438, 92, 46, 36, dpi),
+            ControlId::PauseRec => rect(232, 164, 198, 36, dpi),
+            ControlId::PauseClr => rect(438, 164, 46, 36, dpi),
+            ControlId::Reset => rect(20, 288, 96, 34, dpi),
+            ControlId::Cancel => rect(326, 288, 82, 34, dpi),
+            ControlId::Save => rect(416, 288, 84, 34, dpi),
+        }
+    }
+
+    const ALL_CONTROLS: [ControlId; 7] = [
+        ControlId::UndoRec,
+        ControlId::UndoClr,
+        ControlId::PauseRec,
+        ControlId::PauseClr,
+        ControlId::Reset,
+        ControlId::Cancel,
+        ControlId::Save,
+    ];
+
+    fn hit_test(x: i32, y: i32, dpi: i32) -> Option<ControlId> {
+        ALL_CONTROLS
+            .into_iter()
+            .find(|&id| pt_in_rect(x, y, control_rect(id, dpi)))
+    }
+
+    fn format_display_binding(val: &str) -> String {
         if val.trim().is_empty() {
             "未设置（点击录入）".to_string()
         } else {
-            val.to_string()
+            val.split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" + ")
         }
     }
 
-    fn refresh_buttons(st: &DialogState) {
-        let undo_text = if st.recording == Some(Slot::Undo) {
-            "请按下新组合键... (Esc 取消)".to_string()
-        } else {
-            display_binding(&st.undo_val)
-        };
-        let pause_text = if st.recording == Some(Slot::Pause) {
-            "请按下新组合键... (Esc 取消)".to_string()
-        } else {
-            display_binding(&st.pause_val)
-        };
-        let wu = wide_null(&undo_text);
-        let wp = wide_null(&pause_text);
-        unsafe {
-            SetWindowTextW(st.btn_undo, wu.as_ptr());
-            SetWindowTextW(st.btn_pause, wp.as_ptr());
-        }
+    unsafe fn make_font(dpi: i32, px: i32, weight: i32, face: &str) -> HFONT {
+        let wface = wide_null(face);
+        CreateFontW(
+            -sc(px, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_SWISS) as u32,
+            wface.as_ptr(),
+        )
     }
 
-    fn show_warning(parent: HWND, msg: &str) {
-        let title = wide_null("快捷键设置");
-        let text = wide_null(msg);
+    unsafe fn draw_round_box(
+        hdc: *mut c_void,
+        r: RECT,
+        radius: i32,
+        fill_col: u32,
+        border_col: u32,
+        border_w: i32,
+    ) {
+        let brush = CreateSolidBrush(fill_col);
+        let pen = CreatePen(PS_SOLID, border_w.max(1), border_col);
+        let ob = SelectObject(hdc, brush);
+        let op = SelectObject(hdc, pen);
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        DeleteObject(pen);
+        DeleteObject(brush);
+    }
+
+    unsafe fn draw_text_single(
+        hdc: *mut c_void,
+        text: &str,
+        mut r: RECT,
+        font: HFONT,
+        color: u32,
+        flags: u32,
+    ) {
+        let wt: Vec<u16> = text.encode_utf16().collect();
+        let of = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, wt.as_ptr(), wt.len() as i32, &mut r, flags);
+        SelectObject(hdc, of);
+    }
+
+    unsafe fn draw_text_wrapped_centered(
+        hdc: *mut c_void,
+        text: &str,
+        r: RECT,
+        font: HFONT,
+        color: u32,
+    ) {
+        let wt: Vec<u16> = text.encode_utf16().collect();
+        let of = SelectObject(hdc, font);
+        SetTextColor(hdc, color);
+        let mut calc = RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        DrawTextW(
+            hdc,
+            wt.as_ptr(),
+            wt.len() as i32,
+            &mut calc,
+            DT_LEFT | DT_WORDBREAK | DT_CALCRECT,
+        );
+        let th = calc.bottom - calc.top;
+        let box_h = r.bottom - r.top;
+        let top_y = r.top + ((box_h - th) / 2).max(0);
+        let mut draw_rc = RECT {
+            left: r.left,
+            top: top_y,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        DrawTextW(
+            hdc,
+            wt.as_ptr(),
+            wt.len() as i32,
+            &mut draw_rc,
+            DT_LEFT | DT_WORDBREAK,
+        );
+        SelectObject(hdc, of);
+    }
+
+    /// Draw a crisp wireframe logo mark matching `icons/logo.svg` in the dialog header.
+    unsafe fn draw_brand_badge(hdc: *mut c_void, x: i32, y: i32, size: i32, dpi: i32, accent: u32) {
+        let stroke = sc(2, dpi).max(1);
+        let pen = CreatePen(PS_SOLID, stroke, accent);
+        let op = SelectObject(hdc, pen);
+        let ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let rad = sc(6, dpi);
+        RoundRect(hdc, x, y, x + size, y + size, rad, rad);
+
+        // Inner sidebar divider + 3 redacted dashes
+        let pad = sc(4, dpi);
+        let bar_x = x + pad;
+        let bar_r = x + size * 42 / 100;
+        MoveToEx(hdc, bar_r + sc(2, dpi), y + pad, null_mut());
+        LineTo(hdc, bar_r + sc(2, dpi), y + size - pad);
+        for frac in [30, 50, 70] {
+            let ly = y + size * frac / 100;
+            MoveToEx(hdc, bar_x, ly, null_mut());
+            LineTo(hdc, bar_r - sc(1, dpi), ly);
+        }
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    }
+
+    unsafe fn paint_dialog_surface(
+        hdc: *mut c_void,
+        client_w: i32,
+        client_h: i32,
+        dpi: i32,
+        light_theme: bool,
+        undo_val: &str,
+        pause_val: &str,
+        recording: Option<Slot>,
+        hovered: Option<ControlId>,
+        pressed: Option<ControlId>,
+        error_msg: Option<&str>,
+    ) {
+        let p = palette(light_theme);
+        SetBkMode(hdc, TRANSPARENT as i32);
+
+        // Background canvas
+        let bg_brush = CreateSolidBrush(p.bg);
+        let full_rc = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        FillRect(hdc, &full_rc, bg_brush);
+        DeleteObject(bg_brush);
+
+        let f_title = make_font(dpi, 17, 600, "Microsoft YaHei UI");
+        let f_sub = make_font(dpi, 12, 400, "Microsoft YaHei UI");
+        let f_label = make_font(dpi, 14, 600, "Microsoft YaHei UI");
+        let f_hint = make_font(dpi, 12, 400, "Microsoft YaHei UI");
+        let f_key = make_font(dpi, 13, 600, "Segoe UI");
+        let f_btn = make_font(dpi, 13, 500, "Microsoft YaHei UI");
+        let f_btn_bold = make_font(dpi, 13, 600, "Microsoft YaHei UI");
+
+        // Header: wireframe badge + title + subtitle
+        draw_brand_badge(hdc, sc(22, dpi), sc(19, dpi), sc(22, dpi), dpi, p.accent);
+        draw_text_single(
+            hdc,
+            "快捷键设置",
+            rect(52, 16, 300, 26, dpi),
+            f_title,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_single(
+            hdc,
+            "点击右侧按键框后直接按下新组合键，按 Esc 取消录入",
+            rect(22, 46, 456, 20, dpi),
+            f_sub,
+            p.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Main elevated card
+        draw_round_box(
+            hdc,
+            rect(20, 74, 480, 144, dpi),
+            sc(14, dpi),
+            p.card_bg,
+            p.card_border,
+            1,
+        );
+
+        // Card horizontal divider
+        let div_pen = CreatePen(PS_SOLID, 1, p.divider);
+        let old_pen = SelectObject(hdc, div_pen);
+        MoveToEx(hdc, sc(36, dpi), sc(146, dpi), null_mut());
+        LineTo(hdc, sc(484, dpi), sc(146, dpi));
+        SelectObject(hdc, old_pen);
+        DeleteObject(div_pen);
+
+        // Row 1 labels
+        draw_text_single(
+            hdc,
+            "撤回 / 恢复打码",
+            rect(36, 87, 184, 22, dpi),
+            f_label,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_single(
+            hdc,
+            "按 1 次还原原图，再按恢复打码",
+            rect(36, 111, 188, 18, dpi),
+            f_hint,
+            p.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Row 2 labels
+        draw_text_single(
+            hdc,
+            "暂停 / 恢复打码",
+            rect(36, 159, 184, 22, dpi),
+            f_label,
+            p.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+        draw_text_single(
+            hdc,
+            "暂停期间新截图不会自动处理",
+            rect(36, 183, 188, 18, dpi),
+            f_hint,
+            p.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        // Helper closure for recorder input pills
+        let draw_recorder = |id: ControlId, slot: Slot, val: &str| {
+            let r = control_rect(id, dpi);
+            let is_rec = recording == Some(slot);
+            let is_hov = hovered == Some(id);
+            let (bg, border, bw, fg) = if is_rec {
+                (p.input_rec_bg, p.input_rec_border, sc(2, dpi).max(2), p.input_rec_text)
+            } else if is_hov {
+                (p.input_hover, p.input_hover_border, 1, p.text_primary)
+            } else {
+                let txt_col = if val.trim().is_empty() {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                };
+                (p.input_bg, p.input_border, 1, txt_col)
+            };
+            draw_round_box(hdc, r, sc(10, dpi), bg, border, bw);
+            let label = if is_rec {
+                "请按下新组合键…".to_string()
+            } else {
+                format_display_binding(val)
+            };
+            let font_use = if is_rec || val.trim().is_empty() {
+                f_btn
+            } else {
+                f_key
+            };
+            draw_text_single(
+                hdc,
+                &label,
+                r,
+                font_use,
+                fg,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        };
+
+        draw_recorder(ControlId::UndoRec, Slot::Undo, undo_val);
+        draw_recorder(ControlId::PauseRec, Slot::Pause, pause_val);
+
+        // Secondary & primary buttons
+        let draw_button = |id: ControlId, text: &str, primary: bool| {
+            let r = control_rect(id, dpi);
+            let is_hov = hovered == Some(id);
+            let is_prs = pressed == Some(id);
+            let (bg, border, fg, font_use) = if primary {
+                let c = if is_prs {
+                    p.accent_pressed
+                } else if is_hov {
+                    p.accent_hover
+                } else {
+                    p.accent
+                };
+                (c, c, p.accent_text, f_btn_bold)
+            } else {
+                let c = if is_prs {
+                    p.btn_pressed
+                } else if is_hov {
+                    p.btn_hover
+                } else {
+                    p.btn_bg
+                };
+                (c, p.btn_border, p.btn_text, f_btn)
+            };
+            draw_round_box(hdc, r, sc(10, dpi), bg, border, 1);
+            draw_text_single(
+                hdc,
+                text,
+                r,
+                font_use,
+                fg,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        };
+
+        draw_button(ControlId::UndoClr, "清除", false);
+        draw_button(ControlId::PauseClr, "清除", false);
+        draw_button(ControlId::Reset, "恢复默认", false);
+        draw_button(ControlId::Cancel, "取消", false);
+        draw_button(ControlId::Save, "保存", true);
+
+        // Bottom info / inline error callout box (generous height, auto-wrapped, vertically centered!)
+        let callout_rc = rect(20, 228, 480, 46, dpi);
+        let (c_bg, c_border, c_text, msg) = if let Some(err) = error_msg {
+            (p.err_bg, p.err_border, p.err_text, err)
+        } else {
+            (
+                p.info_bg,
+                p.info_border,
+                p.info_text,
+                "Ctrl+Z 透传监听，不拦截软件正常撤销；仅当前剪贴板为打码截图时生效。",
+            )
+        };
+        draw_round_box(hdc, callout_rc, sc(10, dpi), c_bg, c_border, 1);
+        let text_pad = RECT {
+            left: callout_rc.left + sc(12, dpi),
+            top: callout_rc.top + sc(4, dpi),
+            right: callout_rc.right - sc(12, dpi),
+            bottom: callout_rc.bottom - sc(4, dpi),
+        };
+        draw_text_wrapped_centered(hdc, msg, text_pad, f_hint, c_text);
+
+        DeleteObject(f_title);
+        DeleteObject(f_sub);
+        DeleteObject(f_label);
+        DeleteObject(f_hint);
+        DeleteObject(f_key);
+        DeleteObject(f_btn);
+        DeleteObject(f_btn_bold);
+    }
+
+    fn invalidate(hwnd: HWND) {
         unsafe {
-            MessageBoxW(parent, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 
@@ -372,72 +914,189 @@ mod dialog {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_CTLCOLORSTATIC => {
-                SetBkMode(wparam as _, TRANSPARENT as i32);
-                GetSysColorBrush(COLOR_BTNFACE) as LRESULT
+            WM_ERASEBKGND => 1,
+            WM_SETTINGCHANGE => {
+                ACTIVE_DIALOG.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.light_theme = is_apps_light_theme();
+                        apply_dwm_chrome(hwnd, st.light_theme);
+                        invalidate(hwnd);
+                    }
+                });
+                0
             }
-            WM_COMMAND => {
-                let id = wparam & 0xFFFF;
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) as u32 == 1 {
+                    let is_hand = ACTIVE_DIALOG
+                        .with(|c| c.borrow().as_ref().and_then(|s| s.hovered).is_some());
+                    SetCursor(LoadCursorW(
+                        null_mut(),
+                        if is_hand { IDC_HAND } else { IDC_ARROW },
+                    ));
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                ACTIVE_DIALOG.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else { return };
+                    if !st.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut tme);
+                        st.tracking_mouse = true;
+                    }
+                    let next = hit_test(x, y, st.dpi);
+                    if st.hovered != next {
+                        st.hovered = next;
+                        invalidate(hwnd);
+                    }
+                });
+                0
+            }
+            WM_MOUSELEAVE_MSG => {
+                ACTIVE_DIALOG.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.tracking_mouse = false;
+                        if st.hovered.is_some() || st.pressed.is_some() {
+                            st.hovered = None;
+                            st.pressed = None;
+                            invalidate(hwnd);
+                        }
+                    }
+                });
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                ACTIVE_DIALOG.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        let hit = hit_test(x, y, st.dpi);
+                        st.pressed = hit;
+                        if hit.is_none() && st.recording.is_some() {
+                            st.recording = None;
+                        }
+                        invalidate(hwnd);
+                    }
+                });
+                0
+            }
+            WM_LBUTTONUP => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 let mut should_close = false;
                 ACTIVE_DIALOG.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(st) = borrow.as_mut() else { return };
-                    match id {
-                        ID_BTN_UNDO_REC => {
-                            st.recording = if st.recording == Some(Slot::Undo) {
-                                None
-                            } else {
-                                Some(Slot::Undo)
-                            };
-                            refresh_buttons(st);
-                        }
-                        ID_BTN_UNDO_CLR => {
-                            st.recording = None;
-                            st.undo_val.clear();
-                            refresh_buttons(st);
-                        }
-                        ID_BTN_PAUSE_REC => {
-                            st.recording = if st.recording == Some(Slot::Pause) {
-                                None
-                            } else {
-                                Some(Slot::Pause)
-                            };
-                            refresh_buttons(st);
-                        }
-                        ID_BTN_PAUSE_CLR => {
-                            st.recording = None;
-                            st.pause_val.clear();
-                            refresh_buttons(st);
-                        }
-                        ID_BTN_RESET => {
-                            st.recording = None;
-                            st.undo_val = DEFAULT_HOTKEY_UNDO.to_string();
-                            st.pause_val = DEFAULT_HOTKEY_PAUSE.to_string();
-                            refresh_buttons(st);
-                        }
-                        ID_BTN_SAVE => {
-                            st.recording = None;
-                            if !st.undo_val.is_empty()
-                                && !st.pause_val.is_empty()
-                                && st.undo_val.eq_ignore_ascii_case(&st.pause_val)
-                            {
-                                show_warning(hwnd, "两个功能不能使用相同的快捷键。");
-                                return;
+                    let clicked = hit_test(x, y, st.dpi);
+                    let was_pressed = st.pressed.take();
+                    if clicked.is_some() && clicked == was_pressed {
+                        match clicked.unwrap() {
+                            ControlId::UndoRec => {
+                                st.error_msg = None;
+                                st.recording = if st.recording == Some(Slot::Undo) {
+                                    None
+                                } else {
+                                    Some(Slot::Undo)
+                                };
                             }
-                            st.confirmed = true;
-                            should_close = true;
+                            ControlId::UndoClr => {
+                                st.error_msg = None;
+                                st.recording = None;
+                                st.undo_val.clear();
+                            }
+                            ControlId::PauseRec => {
+                                st.error_msg = None;
+                                st.recording = if st.recording == Some(Slot::Pause) {
+                                    None
+                                } else {
+                                    Some(Slot::Pause)
+                                };
+                            }
+                            ControlId::PauseClr => {
+                                st.error_msg = None;
+                                st.recording = None;
+                                st.pause_val.clear();
+                            }
+                            ControlId::Reset => {
+                                st.error_msg = None;
+                                st.recording = None;
+                                st.undo_val = DEFAULT_HOTKEY_UNDO.to_string();
+                                st.pause_val = DEFAULT_HOTKEY_PAUSE.to_string();
+                            }
+                            ControlId::Save => {
+                                st.recording = None;
+                                if !st.undo_val.is_empty()
+                                    && !st.pause_val.is_empty()
+                                    && st.undo_val.eq_ignore_ascii_case(&st.pause_val)
+                                {
+                                    st.error_msg =
+                                        Some("两个功能不能使用相同的快捷键，请重新设置。".to_string());
+                                } else {
+                                    st.error_msg = None;
+                                    st.save_requested = true;
+                                }
+                            }
+                            ControlId::Cancel => {
+                                st.recording = None;
+                                st.confirmed = false;
+                                should_close = true;
+                            }
                         }
-                        ID_BTN_CANCEL => {
-                            st.recording = None;
-                            st.confirmed = false;
-                            should_close = true;
-                        }
-                        _ => {}
                     }
+                    invalidate(hwnd);
                 });
                 if should_close {
                     DestroyWindow(hwnd);
                 }
+                0
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+
+                    // Double-buffered offscreen paint for zero flicker
+                    let mem_dc = CreateCompatibleDC(hdc);
+                    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                    let old_bmp = SelectObject(mem_dc, mem_bmp);
+
+                    ACTIVE_DIALOG.with(|cell| {
+                        if let Some(st) = cell.borrow().as_ref() {
+                            paint_dialog_surface(
+                                mem_dc,
+                                w,
+                                h,
+                                st.dpi,
+                                st.light_theme,
+                                &st.undo_val,
+                                &st.pause_val,
+                                st.recording,
+                                st.hovered,
+                                st.pressed,
+                                st.error_msg.as_deref(),
+                            );
+                        }
+                    });
+
+                    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                    SelectObject(mem_dc, old_bmp);
+                    DeleteObject(mem_bmp);
+                    DeleteDC(mem_dc);
+                }
+                EndPaint(hwnd, &ps);
                 0
             }
             WM_CLOSE => {
@@ -465,45 +1124,8 @@ mod dialog {
         unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
     }
 
-    fn create_child(
-        class: &str,
-        text: &str,
-        style: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        parent: HWND,
-        id: usize,
-        hinst: *mut core::ffi::c_void,
-        font: HFONT,
-    ) -> HWND {
-        let wc = wide_null(class);
-        let wt = wide_null(text);
-        unsafe {
-            let child = CreateWindowExW(
-                0,
-                wc.as_ptr(),
-                wt.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                w,
-                h,
-                parent,
-                id as _,
-                hinst,
-                null(),
-            );
-            if !child.is_null() && !font.is_null() {
-                SendMessageW(child, WM_SETFONT, font as WPARAM, 1);
-            }
-            child
-        }
-    }
-
-    /// Open a lightweight native Win32 hotkey recorder dialog on the main UI thread.
-    /// Calls `try_apply` when user clicks Save so hotkey conflicts are caught before closing.
+    /// Open a modern Fluent Dark/Light native Win32 hotkey recorder dialog on the main UI thread.
+    /// Calls `try_apply` inline when user clicks Save so conflicts display directly inside the dialog.
     pub fn show_hotkey_dialog<F>(
         current_undo: &str,
         current_pause: &str,
@@ -512,7 +1134,6 @@ mod dialog {
     where
         F: FnMut(Option<HotkeySpec>, Option<HotkeySpec>) -> Result<(), String>,
     {
-        // Prevent duplicate open dialog
         let already_open = ACTIVE_DIALOG.with(|c| {
             c.borrow()
                 .as_ref()
@@ -530,45 +1151,9 @@ mod dialog {
             return None;
         }
 
-        let mut cur_undo = current_undo.to_string();
-        let mut cur_pause = current_pause.to_string();
-
-        loop {
-            let result = run_dialog_once(&cur_undo, &cur_pause)?;
-            let parsed_undo = match parse_hotkey(&result.hotkey_undo) {
-                Ok(v) => v,
-                Err(err) => {
-                    show_warning(null_mut(), &err);
-                    cur_undo = result.hotkey_undo;
-                    cur_pause = result.hotkey_pause;
-                    continue;
-                }
-            };
-            let parsed_pause = match parse_hotkey(&result.hotkey_pause) {
-                Ok(v) => v,
-                Err(err) => {
-                    show_warning(null_mut(), &err);
-                    cur_undo = result.hotkey_undo;
-                    cur_pause = result.hotkey_pause;
-                    continue;
-                }
-            };
-
-            match try_apply(parsed_pause, parsed_undo) {
-                Ok(()) => return Some(result),
-                Err(conflict_msg) => {
-                    show_warning(null_mut(), &conflict_msg);
-                    cur_undo = result.hotkey_undo;
-                    cur_pause = result.hotkey_pause;
-                }
-            }
-        }
-    }
-
-    fn run_dialog_once(initial_undo: &str, initial_pause: &str) -> Option<HotkeyDialogResult> {
         unsafe {
             let hinst = GetModuleHandleW(null());
-            let cls_name = wide_null("UIPrivacyRedactHotkeyDlg");
+            let cls_name = wide_null("UIPrivacyRedactHotkeyDlgV2");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: 0,
@@ -578,7 +1163,7 @@ mod dialog {
                 hInstance: hinst,
                 hIcon: null_mut(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+                hbrBackground: null_mut(),
                 lpszMenuName: null(),
                 lpszClassName: cls_name.as_ptr(),
                 hIconSm: null_mut(),
@@ -587,19 +1172,26 @@ mod dialog {
 
             let dpi = {
                 let hdc = GetDC(null_mut());
-                let val = if !hdc.is_null() {
+                if !hdc.is_null() {
                     let d = GetDeviceCaps(hdc, LOGPIXELSX as i32);
                     ReleaseDC(null_mut(), hdc);
                     if d > 0 { d } else { 96 }
                 } else {
                     96
-                };
-                val
+                }
             };
-            let sc = |v: i32| ((v as f64) * (dpi as f64) / 96.0).round() as i32;
 
-            let win_w = sc(464);
-            let win_h = sc(236);
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+            let ex_style = WS_EX_TOPMOST;
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: sc(CLIENT_W_96, dpi),
+                bottom: sc(CLIENT_H_96, dpi),
+            };
+            AdjustWindowRectEx(&mut wr, style, 0, ex_style);
+            let win_w = wr.right - wr.left;
+            let win_h = wr.bottom - wr.top;
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let pos_x = ((screen_w - win_w) / 2).max(0);
@@ -607,10 +1199,10 @@ mod dialog {
 
             let title = wide_null("快捷键设置 — UI Privacy Redact");
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+                ex_style,
                 cls_name.as_ptr(),
                 title.as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                style,
                 pos_x,
                 pos_y,
                 win_w,
@@ -624,146 +1216,22 @@ mod dialog {
                 return None;
             }
 
-            let font_face = wide_null("Microsoft YaHei UI");
-            let font = CreateFontW(
-                -sc(14),
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                OUT_DEFAULT_PRECIS as u32,
-                CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
-                (DEFAULT_PITCH | FF_DONTCARE) as u32,
-                font_face.as_ptr(),
-            );
-
-            // Row 1: Undo / Toggle redaction
-            create_child("STATIC", "撤回/恢复打码：", 0, sc(20), sc(26), sc(118), sc(24), hwnd, 0, hinst, font);
-            let btn_undo = create_child(
-                "BUTTON",
-                &display_binding(initial_undo),
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(142),
-                sc(20),
-                sc(224),
-                sc(30),
-                hwnd,
-                ID_BTN_UNDO_REC,
-                hinst,
-                font,
-            );
-            create_child(
-                "BUTTON",
-                "清除",
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(374),
-                sc(20),
-                sc(56),
-                sc(30),
-                hwnd,
-                ID_BTN_UNDO_CLR,
-                hinst,
-                font,
-            );
-
-            // Row 2: Pause / Resume
-            create_child("STATIC", "暂停/恢复打码：", 0, sc(20), sc(72), sc(118), sc(24), hwnd, 0, hinst, font);
-            let btn_pause = create_child(
-                "BUTTON",
-                &display_binding(initial_pause),
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(142),
-                sc(66),
-                sc(224),
-                sc(30),
-                hwnd,
-                ID_BTN_PAUSE_REC,
-                hinst,
-                font,
-            );
-            create_child(
-                "BUTTON",
-                "清除",
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(374),
-                sc(66),
-                sc(56),
-                sc(30),
-                hwnd,
-                ID_BTN_PAUSE_CLR,
-                hinst,
-                font,
-            );
-
-            // Hint
-            create_child(
-                "STATIC",
-                "点击按钮后按下新组合键；Ctrl+Z 透传不抢占软件撤销，连按两次恢复打码。",
-                0,
-                sc(20),
-                sc(110),
-                sc(420),
-                sc(24),
-                hwnd,
-                0,
-                hinst,
-                font,
-            );
-
-            // Bottom action buttons
-            create_child(
-                "BUTTON",
-                "恢复默认",
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(20),
-                sc(148),
-                sc(92),
-                sc(30),
-                hwnd,
-                ID_BTN_RESET,
-                hinst,
-                font,
-            );
-            create_child(
-                "BUTTON",
-                "保存",
-                WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                sc(244),
-                sc(148),
-                sc(88),
-                sc(30),
-                hwnd,
-                ID_BTN_SAVE,
-                hinst,
-                font,
-            );
-            create_child(
-                "BUTTON",
-                "取消",
-                WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(342),
-                sc(148),
-                sc(88),
-                sc(30),
-                hwnd,
-                ID_BTN_CANCEL,
-                hinst,
-                font,
-            );
+            let light_theme = is_apps_light_theme();
+            apply_dwm_chrome(hwnd, light_theme);
 
             ACTIVE_DIALOG.with(|cell| {
                 *cell.borrow_mut() = Some(DialogState {
                     hwnd,
-                    btn_undo,
-                    btn_pause,
-                    undo_val: initial_undo.to_string(),
-                    pause_val: initial_pause.to_string(),
+                    dpi,
+                    light_theme,
+                    undo_val: current_undo.to_string(),
+                    pause_val: current_pause.to_string(),
                     recording: None,
+                    hovered: None,
+                    pressed: None,
+                    tracking_mouse: false,
+                    error_msg: None,
+                    save_requested: false,
                     confirmed: false,
                     closed: false,
                 });
@@ -771,6 +1239,7 @@ mod dialog {
 
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
+            invalidate(hwnd);
 
             let mut msg: MSG = std::mem::zeroed();
             while IsWindow(hwnd) != 0 {
@@ -779,16 +1248,35 @@ mod dialog {
                     break;
                 }
 
-                // Intercept keyboard input globally for this dialog while recording a hotkey
-                let recording_slot = ACTIVE_DIALOG.with(|c| c.borrow().as_ref().and_then(|s| s.recording));
-                if let Some(slot) = recording_slot {
-                    if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
-                        let vk = msg.wParam as u32;
+                // Intercept keyboard events for hotkey recording, Enter to save, Esc to cancel
+                if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                    let vk = msg.wParam as u32;
+                    let recording_slot =
+                        ACTIVE_DIALOG.with(|c| c.borrow().as_ref().and_then(|s| s.recording));
+                    if let Some(slot) = recording_slot {
                         if vk == VK_ESCAPE as u32 {
                             ACTIVE_DIALOG.with(|c| {
                                 if let Some(st) = c.borrow_mut().as_mut() {
                                     st.recording = None;
-                                    refresh_buttons(st);
+                                    invalidate(hwnd);
+                                }
+                            });
+                            continue;
+                        }
+                        if (vk == VK_BACK as u32 || vk == VK_DELETE as u32)
+                            && !key_down(VK_CONTROL)
+                            && !key_down(VK_MENU)
+                            && !key_down(VK_SHIFT)
+                        {
+                            ACTIVE_DIALOG.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    match slot {
+                                        Slot::Undo => st.undo_val.clear(),
+                                        Slot::Pause => st.pause_val.clear(),
+                                    }
+                                    st.recording = None;
+                                    st.error_msg = None;
+                                    invalidate(hwnd);
                                 }
                             });
                             continue;
@@ -812,20 +1300,82 @@ mod dialog {
                                         Slot::Pause => st.pause_val = formatted,
                                     }
                                     st.recording = None;
-                                    refresh_buttons(st);
+                                    st.error_msg = None;
+                                    invalidate(hwnd);
+                                }
+                            });
+                        } else {
+                            ACTIVE_DIALOG.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    st.error_msg = Some(
+                                        "请搭配修饰键（Ctrl / Alt / Shift / Win）或使用 F1–F12 功能键。"
+                                            .to_string(),
+                                    );
+                                    invalidate(hwnd);
                                 }
                             });
                         }
                         continue;
+                    } else if vk == VK_ESCAPE as u32 {
+                        DestroyWindow(hwnd);
+                        continue;
+                    } else if vk == VK_RETURN as u32 {
+                        ACTIVE_DIALOG.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                if !st.undo_val.is_empty()
+                                    && !st.pause_val.is_empty()
+                                    && st.undo_val.eq_ignore_ascii_case(&st.pause_val)
+                                {
+                                    st.error_msg =
+                                        Some("两个功能不能使用相同的快捷键，请重新设置。".to_string());
+                                    invalidate(hwnd);
+                                } else {
+                                    st.save_requested = true;
+                                }
+                            }
+                        });
                     }
                 }
 
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-            }
 
-            if !font.is_null() {
-                DeleteObject(font as _);
+                // Validate and apply inline when Save was triggered
+                let pending = ACTIVE_DIALOG.with(|c| {
+                    let mut borrow = c.borrow_mut();
+                    let st = borrow.as_mut()?;
+                    if st.save_requested {
+                        st.save_requested = false;
+                        Some((st.undo_val.clone(), st.pause_val.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((undo_str, pause_str)) = pending {
+                    let validation = (|| -> Result<(), String> {
+                        let parsed_undo = parse_hotkey(&undo_str)?;
+                        let parsed_pause = parse_hotkey(&pause_str)?;
+                        try_apply(parsed_pause, parsed_undo)
+                    })();
+                    match validation {
+                        Ok(()) => {
+                            ACTIVE_DIALOG.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    st.confirmed = true;
+                                }
+                            });
+                            DestroyWindow(hwnd);
+                        }
+                        Err(err_msg) => {
+                            ACTIVE_DIALOG.with(|c| {
+                                if let Some(st) = c.borrow_mut().as_mut() {
+                                    st.error_msg = Some(err_msg);
+                                }
+                            });
+                            invalidate(hwnd);
+                        }
+                    }
+                }
             }
 
             ACTIVE_DIALOG.with(|cell| {
@@ -839,6 +1389,70 @@ mod dialog {
                     None
                 }
             })
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_preview_png(
+        path: &std::path::Path,
+        light_theme: bool,
+        dpi: i32,
+        recording_undo: bool,
+        error_msg: Option<&str>,
+    ) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        unsafe {
+            let w = sc(CLIENT_W_96, dpi);
+            let h = sc(CLIENT_H_96, dpi);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed(); 1],
+            };
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let old = SelectObject(mem_dc, hbmp);
+
+            paint_dialog_surface(
+                mem_dc,
+                w,
+                h,
+                dpi,
+                light_theme,
+                DEFAULT_HOTKEY_UNDO,
+                DEFAULT_HOTKEY_PAUSE,
+                if recording_undo { Some(Slot::Undo) } else { None },
+                Some(ControlId::Save),
+                None,
+                error_msg,
+            );
+
+            let bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+            let mut img = image::RgbImage::new(w as u32, h as u32);
+            for (i, px) in img.pixels_mut().enumerate() {
+                px.0 = [bgra[i * 4 + 2], bgra[i * 4 + 1], bgra[i * 4]];
+            }
+            img.save(path).expect("save preview png");
+
+            SelectObject(mem_dc, old);
+            DeleteObject(hbmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
         }
     }
 }
@@ -888,5 +1502,20 @@ mod tests {
         assert!(parse_hotkey("Z").is_err(), "bare letter must be rejected");
         assert!(parse_hotkey("Ctrl+").is_err(), "trailing plus must be rejected");
         assert!(parse_hotkey("Ctrl+Shift").is_err(), "modifiers only must be rejected");
+
+        #[cfg(target_os = "windows")]
+        if let Ok(dir) = std::env::var("HOTKEY_PREVIEW_DIR") {
+            let p = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&p);
+            dialog::render_preview_png(&p.join("dark_normal_150.png"), false, 144, false, None);
+            dialog::render_preview_png(
+                &p.join("dark_rec_err_150.png"),
+                false,
+                144,
+                true,
+                Some("撤回快捷键（Ctrl+Alt+Z）已被其他程序占用，请更换其他组合键。"),
+            );
+            dialog::render_preview_png(&p.join("light_normal_150.png"), true, 144, false, None);
+        }
     }
 }
