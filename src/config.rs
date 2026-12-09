@@ -54,7 +54,7 @@ impl Default for AppConfig {
             use_directml: false,
             beep_on_redact: false,
             show_toast: true,
-            autostart: false,
+            autostart: true,
             hotkey_undo: DEFAULT_HOTKEY_UNDO.to_string(),
             hotkey_pause: DEFAULT_HOTKEY_PAUSE.to_string(),
             idle_unload_secs: 180,

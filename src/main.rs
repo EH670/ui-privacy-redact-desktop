@@ -103,7 +103,12 @@ fn main() {
     let manifest = load_manifest().expect("embedded models-manifest.json must be valid");
     let mut cfg = load_config();
     if let Some(auto) = build_auto_launch() {
-        if let Ok(enabled) = auto.is_enabled() {
+        if cfg.autostart {
+            // Default-on autostart: register (or refresh exe path if moved) in HKCU\...\Run
+            if auto.enable().is_err() {
+                cfg.autostart = auto.is_enabled().unwrap_or(false);
+            }
+        } else if let Ok(enabled) = auto.is_enabled() {
             cfg.autostart = enabled;
         }
     }
