@@ -844,47 +844,126 @@ pub fn redact_boxes_in_place(
     pad: u32,
 ) {
     let (w, h) = out.dimensions();
+    if w == 0 || h == 0 || boxes.is_empty() {
+        return;
+    }
     let w_i = w as i32;
     let h_i = h as i32;
     let pad_i = pad as i32;
 
-    for &[bx1, by1, bx2, by2] in boxes {
-        let x1 = (bx1 - pad_i).clamp(0, w_i) as u32;
-        let y1 = (by1 - pad_i).clamp(0, h_i) as u32;
-        let x2 = (bx2 + pad_i).clamp(0, w_i) as u32;
-        let y2 = (by2 + pad_i).clamp(0, h_i) as u32;
-        if x2 <= x1 || y2 <= y1 {
-            continue;
-        }
-        let rw = x2 - x1;
-        let rh = y2 - y1;
+    let rects: Vec<(u32, u32, u32, u32)> = boxes
+        .iter()
+        .filter_map(|&[bx1, by1, bx2, by2]| {
+            let x1 = (bx1 - pad_i).clamp(0, w_i) as u32;
+            let y1 = (by1 - pad_i).clamp(0, h_i) as u32;
+            let x2 = (bx2 + pad_i).clamp(0, w_i) as u32;
+            let y2 = (by2 + pad_i).clamp(0, h_i) as u32;
+            (x2 > x1 && y2 > y1).then_some((x1, y1, x2, y2))
+        })
+        .collect();
 
-        match mode {
-            RedactionMode::Solid => {
-                let fill = Rgb([32, 34, 38]);
+    if rects.is_empty() {
+        return;
+    }
+
+    match mode {
+        RedactionMode::Solid => {
+            let fill = Rgb([32, 34, 38]);
+            for &(x1, y1, x2, y2) in &rects {
                 for y in y1..y2 {
                     for x in x1..x2 {
                         out.put_pixel(x, y, fill);
                     }
                 }
             }
-            RedactionMode::Mosaic => {
-                let region = imageops::crop_imm(out, x1, y1, rw, rh).to_image();
-                let block = strength.max(6);
-                let sw = (rw / block).max(1);
-                let sh = (rh / block).max(1);
-                let small = imageops::resize(&region, sw, sh, FilterType::Triangle);
-                let pixelated = imageops::resize(&small, rw, rh, FilterType::Nearest);
-                let _ = out.copy_from(&pixelated, x1, y1);
+        }
+        RedactionMode::Mosaic => {
+            // Global phase-locked seamless mosaic:
+            // Every mosaic cell is aligned to global image coordinates `(x / block, y / block)` and
+            // averaged once from the unmodified source image, eliminating grid phase seams and
+            // double-pixelation wherever multiple detection boxes touch or overlap.
+            let block = strength.max(6);
+            let mut cell_colors: HashMap<(u32, u32), Rgb<u8>> = HashMap::new();
+            for &(x1, y1, x2, y2) in &rects {
+                let gx_start = x1 / block;
+                let gx_end = (x2 - 1) / block;
+                let gy_start = y1 / block;
+                let gy_end = (y2 - 1) / block;
+                for gy in gy_start..=gy_end {
+                    let cy1 = gy * block;
+                    let cy2 = (cy1 + block).min(h);
+                    for gx in gx_start..=gx_end {
+                        cell_colors.entry((gx, gy)).or_insert_with(|| {
+                            let cx1 = gx * block;
+                            let cx2 = (cx1 + block).min(w);
+                            let mut sum_r: u64 = 0;
+                            let mut sum_g: u64 = 0;
+                            let mut sum_b: u64 = 0;
+                            let mut cnt: u64 = 0;
+                            for y in cy1..cy2 {
+                                for x in cx1..cx2 {
+                                    let p = out.get_pixel(x, y).0;
+                                    sum_r += p[0] as u64;
+                                    sum_g += p[1] as u64;
+                                    sum_b += p[2] as u64;
+                                    cnt += 1;
+                                }
+                            }
+                            let c = cnt.max(1);
+                            Rgb([
+                                ((sum_r + c / 2) / c) as u8,
+                                ((sum_g + c / 2) / c) as u8,
+                                ((sum_b + c / 2) / c) as u8,
+                            ])
+                        });
+                    }
+                }
             }
-            RedactionMode::Blur => {
-                let region = imageops::crop_imm(out, x1, y1, rw, rh).to_image();
-                let blurred = if strength == 0 {
-                    region
-                } else {
-                    imageops::fast_blur(&region, strength as f32)
-                };
-                let _ = out.copy_from(&blurred, x1, y1);
+            for &(x1, y1, x2, y2) in &rects {
+                for y in y1..y2 {
+                    let gy = y / block;
+                    for x in x1..x2 {
+                        let gx = x / block;
+                        if let Some(&color) = cell_colors.get(&(gx, gy)) {
+                            out.put_pixel(x, y, color);
+                        }
+                    }
+                }
+            }
+        }
+        RedactionMode::Blur => {
+            if strength == 0 {
+                return;
+            }
+            // Seamless read-before-write halo blur:
+            // 1. Expand each crop by `halo = 3 * strength` (full 3-pass Gaussian support) and read
+            //    from the unmodified `out` BEFORE writing any patch back (prevents double-blurring).
+            // 2. Keep only the exact `[x1..x2, y1..y2]` interior of each blurred halo crop.
+            // Because neighboring/overlapping boxes sample the exact same unblurred context across
+            // shared boundaries, their blurred values match continuously with zero visible seam.
+            let halo = (strength.saturating_mul(3)).min(96);
+            let mut patches: Vec<(u32, u32, RgbImage)> = Vec::with_capacity(rects.len());
+            for &(x1, y1, x2, y2) in &rects {
+                let hx1 = x1.saturating_sub(halo);
+                let hy1 = y1.saturating_sub(halo);
+                let hx2 = x2.saturating_add(halo).min(w);
+                let hy2 = y2.saturating_add(halo).min(h);
+                let hw = hx2 - hx1;
+                let hh = hy2 - hy1;
+                let halo_crop = imageops::crop_imm(out, hx1, hy1, hw, hh).to_image();
+                let blurred_halo = imageops::fast_blur(&halo_crop, strength as f32);
+                let inner = imageops::crop_imm(
+                    &blurred_halo,
+                    x1 - hx1,
+                    y1 - hy1,
+                    x2 - x1,
+                    y2 - y1,
+                )
+                .to_image();
+                patches.push((x1, y1, inner));
+            }
+            for (x1, y1, patch) in patches {
+                let _ = out.copy_from(&patch, x1, y1);
             }
         }
     }
@@ -983,6 +1062,51 @@ mod tests {
         assert_eq!(*blur.get_pixel(10, 10), Rgb([200, 180, 160]));
         let p = blur.get_pixel(80, 55);
         assert!(p[0] > 50 && p[0] < 220 && p[2] > 50 && p[2] < 220);
+    }
+
+    #[test]
+    fn test_seamless_touching_and_overlapping_redaction() {
+        // High-contrast vertical stripe + gradient crossing the boundary y = 80
+        let mut img = RgbImage::new(240, 200);
+        for y in 0..200u32 {
+            for x in 0..240u32 {
+                let stripe = if y < 80 { 40u8 } else { 210u8 };
+                let gx = ((x * 200) / 240) as u8;
+                img.put_pixel(x, y, Rgb([stripe, gx, (255 - stripe / 2)]));
+            }
+        }
+        // L-shaped touching boxes (top bar + left sidebar) AND an overlapping box
+        let boxes = [[0, 0, 240, 80], [0, 80, 120, 200], [0, 60, 120, 110]];
+
+        // 1. Seamless Blur: zero step discontinuity across y=59->60, y=79->80, y=109->110
+        let blurred = redact_boxes(&img, &boxes, RedactionMode::Blur, 16, 0);
+        for seam_y in [60u32, 80u32, 110u32] {
+            for x in 10..110u32 {
+                let above = blurred.get_pixel(x, seam_y - 1).0;
+                let below = blurred.get_pixel(x, seam_y).0;
+                for c in 0..3 {
+                    let diff = (above[c] as i32 - below[c] as i32).abs();
+                    assert!(
+                        diff <= 6,
+                        "Blur seam detected at ({x},{seam_y}) ch={c}: above={} below={} diff={diff}",
+                        above[c],
+                        below[c]
+                    );
+                }
+            }
+        }
+
+        // 2. Seamless Mosaic: global grid phase-locked (block=16 => y=64..79 share one tile, y=80..95 share next;
+        //    use y=72 seam inside tile y=64..80 to verify two touching boxes on y=72 share identical tile color!)
+        let touching_mid_tile = [[0, 0, 240, 72], [0, 72, 120, 200]];
+        let mosaic = redact_boxes(&img, &touching_mid_tile, RedactionMode::Mosaic, 16, 0);
+        for x in 0..120u32 {
+            assert_eq!(
+                mosaic.get_pixel(x, 71),
+                mosaic.get_pixel(x, 72),
+                "Mosaic grid misaligned across box seam at x={x}"
+            );
+        }
     }
 
     #[test]
