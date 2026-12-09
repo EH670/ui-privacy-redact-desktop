@@ -334,7 +334,7 @@ mod dialog {
 
     fn display_binding(val: &str) -> String {
         if val.trim().is_empty() {
-            "未设置（点击录入）".to_string()
+            "未设置".to_string()
         } else {
             val.to_string()
         }
@@ -342,12 +342,12 @@ mod dialog {
 
     fn refresh_buttons(st: &DialogState) {
         let undo_text = if st.recording == Some(Slot::Undo) {
-            "请按下新组合键... (Esc 取消)".to_string()
+            "请按下快捷键...".to_string()
         } else {
             display_binding(&st.undo_val)
         };
         let pause_text = if st.recording == Some(Slot::Pause) {
-            "请按下新组合键... (Esc 取消)".to_string()
+            "请按下快捷键...".to_string()
         } else {
             display_binding(&st.pause_val)
         };
@@ -605,8 +605,8 @@ mod dialog {
             let mut wr = RECT {
                 left: 0,
                 top: 0,
-                right: sc(460),
-                bottom: sc(208),
+                right: sc(440),
+                bottom: sc(158),
             };
             AdjustWindowRectEx(&mut wr, style, 0, ex_style);
             let win_w = wr.right - wr.left;
@@ -616,7 +616,7 @@ mod dialog {
             let pos_x = ((screen_w - win_w) / 2).max(0);
             let pos_y = ((screen_h - win_h) / 2).max(0);
 
-            let title = wide_null("快捷键设置 — UI Privacy Redact");
+            let title = wide_null("快捷键设置");
             let hwnd = CreateWindowExW(
                 ex_style,
                 cls_name.as_ptr(),
@@ -653,14 +653,14 @@ mod dialog {
                 font_face.as_ptr(),
             );
 
-            // Row 1: Undo / Toggle redaction (symmetric 20px left/right margins)
+            // Row 1: Undo / Toggle redaction
             create_child(
                 "STATIC",
-                "撤回/恢复打码：",
+                "撤回/恢复：",
                 SS_CENTERIMAGE,
                 sc(20),
-                sc(22),
-                sc(118),
+                sc(20),
+                sc(88),
                 sc(30),
                 hwnd,
                 0,
@@ -671,9 +671,9 @@ mod dialog {
                 "BUTTON",
                 &display_binding(initial_undo),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(142),
-                sc(22),
-                sc(230),
+                sc(112),
+                sc(20),
+                sc(240),
                 sc(30),
                 hwnd,
                 ID_BTN_UNDO_REC,
@@ -684,8 +684,8 @@ mod dialog {
                 "BUTTON",
                 "清除",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(380),
-                sc(22),
+                sc(360),
+                sc(20),
                 sc(60),
                 sc(30),
                 hwnd,
@@ -697,11 +697,11 @@ mod dialog {
             // Row 2: Pause / Resume
             create_child(
                 "STATIC",
-                "暂停/恢复打码：",
+                "暂停/恢复：",
                 SS_CENTERIMAGE,
                 sc(20),
-                sc(64),
-                sc(118),
+                sc(62),
+                sc(88),
                 sc(30),
                 hwnd,
                 0,
@@ -712,9 +712,9 @@ mod dialog {
                 "BUTTON",
                 &display_binding(initial_pause),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(142),
-                sc(64),
-                sc(230),
+                sc(112),
+                sc(62),
+                sc(240),
                 sc(30),
                 hwnd,
                 ID_BTN_PAUSE_REC,
@@ -725,8 +725,8 @@ mod dialog {
                 "BUTTON",
                 "清除",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(380),
-                sc(64),
+                sc(360),
+                sc(62),
                 sc(60),
                 sc(30),
                 hwnd,
@@ -735,29 +735,14 @@ mod dialog {
                 font,
             );
 
-            // Hint (generous 2-line height so text never clips at any DPI)
-            create_child(
-                "STATIC",
-                "点击按钮后按下新组合键；Ctrl+Z 透传不抢占软件撤销，连按两次恢复打码。",
-                0,
-                sc(20),
-                sc(108),
-                sc(420),
-                sc(40),
-                hwnd,
-                0,
-                hinst,
-                font,
-            );
-
-            // Bottom action buttons (aligned flush with x=20 left and x=440 right)
+            // Bottom action buttons
             create_child(
                 "BUTTON",
                 "恢复默认",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 sc(20),
-                sc(158),
-                sc(92),
+                sc(110),
+                sc(88),
                 sc(30),
                 hwnd,
                 ID_BTN_RESET,
@@ -768,9 +753,9 @@ mod dialog {
                 "BUTTON",
                 "保存",
                 WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                sc(256),
-                sc(158),
-                sc(88),
+                sc(244),
+                sc(110),
+                sc(84),
                 sc(30),
                 hwnd,
                 ID_BTN_SAVE,
@@ -781,9 +766,9 @@ mod dialog {
                 "BUTTON",
                 "取消",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                sc(352),
-                sc(158),
-                sc(88),
+                sc(336),
+                sc(110),
+                sc(84),
                 sc(30),
                 hwnd,
                 ID_BTN_CANCEL,
