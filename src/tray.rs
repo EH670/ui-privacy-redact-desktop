@@ -63,18 +63,6 @@ fn category_label(cat: &str) -> &'static str {
     }
 }
 
-fn model_label(id: &str, size_bytes: u64) -> String {
-    let mb = size_bytes as f64 / (1024.0 * 1024.0);
-    let name = match id {
-        "v6_n_int8" => "v6_n INT8",
-        "v6_s_int8" => "v6_s INT8",
-        "v6_n" => "v6_n FP32",
-        "v6_s" => "v6_s FP32",
-        other => other,
-    };
-    format!("{name} ({mb:.1} MB)")
-}
-
 pub fn format_tooltip(snap: &TraySnapshot) -> String {
     if let Some(dl) = &snap.download_message {
         return format!("UI Privacy Redact · {dl}");
@@ -191,21 +179,8 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         cat_sub.append(&item)?;
     }
 
-    // 设置 (折叠模型与灵敏度为二级子菜单，避免单层堆砌)
+    // 设置 (精简项，锁定单一轻量模型)
     let more_sub = Submenu::new("设置", true);
-
-    let model_sub = Submenu::new("模型", true);
-    for m in &snap.models {
-        let active = snap.active_model_id.as_deref() == Some(m.id.as_str());
-        let item = CheckMenuItem::with_id(
-            format!("model_{}", m.id),
-            model_label(&m.id, m.size_bytes),
-            true,
-            active,
-            None,
-        );
-        model_sub.append(&item)?;
-    }
 
     let conf_sub = Submenu::new("灵敏度", true);
     for (val, id, lbl) in [
@@ -251,13 +226,6 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         snap.config.exclude_clipboard_history,
         None,
     );
-    let dml_item = CheckMenuItem::with_id(
-        "toggle_directml",
-        "GPU 加速",
-        true,
-        snap.config.use_directml,
-        None,
-    );
     let autostart_item = CheckMenuItem::with_id(
         "toggle_autostart",
         "开机自启",
@@ -267,14 +235,12 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
     );
     let open_dir_item = MenuItem::with_id("open_data_dir", "打开数据目录", true, None);
     more_sub.append_items(&[
-        &model_sub,
         &conf_sub,
         &PredefinedMenuItem::separator(),
         &toast_item,
         &beep_item,
         &idle_item,
         &hist_item,
-        &dml_item,
         &autostart_item,
         &PredefinedMenuItem::separator(),
         &open_dir_item,

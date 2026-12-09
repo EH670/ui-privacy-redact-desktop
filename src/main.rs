@@ -257,12 +257,6 @@ fn main() {
                         let _ = worker_state.mutate_config(|c| c.conf_thresh = conf);
                         notifier.request_tray_refresh();
                     }
-                    "toggle_directml" => {
-                        let _ = worker_state.mutate_config(|c| c.use_directml = !c.use_directml);
-                        notifier.request_tray_refresh();
-                        let model_id = worker_state.selected_model_entry().id;
-                        spawn_model_loader(&worker_rt, worker_state.clone(), notifier, model_id);
-                    }
                     "toggle_idle_unload" => {
                         let _ = worker_state.mutate_config(|c| {
                             c.idle_unload_secs = if c.idle_unload_secs > 0 { 0 } else { 180 };
@@ -318,13 +312,6 @@ fn main() {
                                 let _ = worker_state.mutate_config(|c| c.strength = val);
                                 notifier.request_tray_refresh();
                             }
-                        } else if let Some(model_id) = other.strip_prefix("model_") {
-                            spawn_model_loader(
-                                &worker_rt,
-                                worker_state.clone(),
-                                notifier,
-                                model_id.to_string(),
-                            );
                         }
                     }
                 },

@@ -79,9 +79,8 @@ impl AppConfig {
                 false
             }
         });
-        if self.selected_model.trim().is_empty() {
-            self.selected_model = "v6_n_int8".to_string();
-        }
+        self.selected_model = "v6_n_int8".to_string();
+        self.use_directml = false;
         self.hotkey_undo = match parse_hotkey(&self.hotkey_undo) {
             Ok(Some(hk)) => hk.to_canonical_string(),
             Ok(None) => String::new(),
