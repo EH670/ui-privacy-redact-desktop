@@ -1,0 +1,48 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --lib
+
+      - name: Build Windows x64 Release
+        run: cargo build --release
+
+      - name: Package portable ZIP and SHA256SUMS
+        shell: pwsh
+        run: |
+          $stage = "release-stage\ui-privacy-redact-desktop"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\ui-privacy-redact-desktop.exe" $stage
+          if (Test-Path "target\release\DirectML.dll") {
+            Copy-Item "target\release\DirectML.dll" $stage
+          }
+          Copy-Item "models-manifest.json", "README.md", "LICENSE" $stage
+          $zip = "ui-privacy-redact-desktop-windows-x64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  $zip" | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ui-privacy-redact-desktop-windows-x64.zip
+            SHA256SUMS.txt
