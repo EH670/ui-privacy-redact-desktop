@@ -6,13 +6,17 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use auto_launch::AutoLaunchBuilder;
 use tray_icon::menu::MenuEvent;
 
+use ui_privacy_redact_desktop::autostart::{
+    close_existing_tray_window, current_user_sid, install_admin_task, is_admin_task_installed,
+    is_process_elevated, is_registry_autostart_enabled, run_elevated_self, set_registry_autostart,
+    uninstall_admin_task, ARG_DISABLE_ADMIN_AUTOSTART, ARG_ENABLE_ADMIN_AUTOSTART,
+};
 use ui_privacy_redact_desktop::clipboard::{
     AppEvent, MessageWindow, SingleInstanceGuard, UiNotifier,
 };
-use ui_privacy_redact_desktop::config::{app_data_dir, load_config};
+use ui_privacy_redact_desktop::config::{app_data_dir, load_config, save_config};
 use ui_privacy_redact_desktop::detector::RedactionMode;
 use ui_privacy_redact_desktop::hotkeys::{parse_hotkey, show_hotkey_dialog};
 use ui_privacy_redact_desktop::i18n::{fmt_hotkey_conflict, fmt_toast_redacted, init_lang, tr};
@@ -20,16 +24,6 @@ use ui_privacy_redact_desktop::manifest::{download_and_verify_model, load_manife
 use ui_privacy_redact_desktop::toast::ToastWindow;
 use ui_privacy_redact_desktop::tray::TrayController;
 use ui_privacy_redact_desktop::watcher::{AppState, WatchOutcome};
-
-fn build_auto_launch() -> Option<auto_launch::AutoLaunch> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_str = exe.to_string_lossy().to_string();
-    AutoLaunchBuilder::new()
-        .set_app_name("UIPrivacyRedact")
-        .set_app_path(&exe_str)
-        .build()
-        .ok()
-}
 
 fn spawn_models_loader(
     rt: &tokio::runtime::Handle,
@@ -94,29 +88,99 @@ fn spawn_models_loader(
     });
 }
 
-fn main() {
-    let _single_instance =
+fn acquire_single_instance(wait_for_takeover: bool) -> Option<SingleInstanceGuard> {
+    let attempts = if wait_for_takeover { 60 } else { 1 };
+    for i in 0..attempts {
         match SingleInstanceGuard::acquire("Local\\UIPrivacyRedactDesktopSingleInstance") {
-            Ok(Some(guard)) => guard,
-            Ok(None) => return,
+            Ok(Some(guard)) => return Some(guard),
+            Ok(None) => {
+                if i + 1 < attempts {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
             Err(err) => {
                 eprintln!("[ui-privacy-redact] Single instance check error: {err}");
-                return;
+                return None;
             }
-        };
+        }
+    }
+    None
+}
+
+fn main() {
+    let cli_args: Vec<String> = std::env::args().collect();
+    let mut takeover_toast = false;
+
+    if let Some(cmd) = cli_args.get(1).map(|s| s.as_str()) {
+        if cmd == ARG_DISABLE_ADMIN_AUTOSTART {
+            if !is_process_elevated() {
+                std::process::exit(1);
+            }
+            match uninstall_admin_task() {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("[ui-privacy-redact] {err}");
+                    std::process::exit(2);
+                }
+            }
+        } else if cmd == ARG_ENABLE_ADMIN_AUTOSTART {
+            if !is_process_elevated() {
+                std::process::exit(1);
+            }
+            let target_sid = cli_args
+                .get(2)
+                .cloned()
+                .or_else(|| current_user_sid().ok())
+                .unwrap_or_default();
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(_) => std::process::exit(2),
+            };
+            if target_sid.is_empty() || install_admin_task(&exe, &target_sid).is_err() {
+                std::process::exit(2);
+            }
+            let same_user = current_user_sid()
+                .map(|s| s.eq_ignore_ascii_case(&target_sid))
+                .unwrap_or(false);
+            if !same_user {
+                // Separate admin account elevated for another user: parent instance updates its config
+                std::process::exit(0);
+            }
+            let _ = set_registry_autostart(false);
+            let mut cfg = load_config();
+            cfg.autostart = true;
+            cfg.elevated_autostart = true;
+            let _ = save_config(&cfg);
+            close_existing_tray_window();
+            takeover_toast = true;
+        }
+    }
+
+    let Some(_single_instance) = acquire_single_instance(takeover_toast) else {
+        return;
+    };
 
     let manifest = load_manifest().expect("embedded models-manifest.json must be valid");
     let mut cfg = load_config();
     let _lang = init_lang(&cfg.language);
-    if let Some(auto) = build_auto_launch() {
-        if cfg.autostart {
-            // Default-on autostart: register (or refresh exe path if moved) in HKCU\...\Run
-            if auto.enable().is_err() {
-                cfg.autostart = auto.is_enabled().unwrap_or(false);
+    let elevated = is_process_elevated();
+    if cfg.elevated_autostart {
+        if elevated {
+            if let (Ok(exe), Ok(sid)) = (std::env::current_exe(), current_user_sid()) {
+                let _ = install_admin_task(&exe, &sid);
             }
-        } else if let Ok(enabled) = auto.is_enabled() {
-            cfg.autostart = enabled;
+            let _ = set_registry_autostart(false);
         }
+    } else if cfg.autostart {
+        // Default-on standard autostart: register (or refresh exe path if moved) in HKCU\...\Run
+        if set_registry_autostart(true).is_err() {
+            cfg.autostart = is_registry_autostart_enabled();
+        }
+        if elevated && is_admin_task_installed() {
+            let _ = uninstall_admin_task();
+        }
+    } else if elevated && is_admin_task_installed() {
+        let _ = uninstall_admin_task();
     }
 
     let initial_pause = parse_hotkey(&cfg.hotkey_pause).ok().flatten();
@@ -296,14 +360,124 @@ fn main() {
                         notifier.request_tray_refresh();
                     }
                     "toggle_autostart" => {
-                        if let Some(auto) = build_auto_launch() {
-                            let target = !worker_state.config().autostart;
-                            let res = if target { auto.enable() } else { auto.disable() };
-                            if res.is_ok() {
-                                let _ = worker_state.mutate_config(|c| c.autostart = target);
+                        let cur = worker_state.config();
+                        if cur.autostart {
+                            if cur.elevated_autostart {
+                                if is_process_elevated() {
+                                    if uninstall_admin_task().is_ok() {
+                                        let _ = set_registry_autostart(false);
+                                        let _ = worker_state.mutate_config(|c| {
+                                            c.autostart = false;
+                                            c.elevated_autostart = false;
+                                        });
+                                    }
+                                    notifier.request_tray_refresh();
+                                } else {
+                                    let st = worker_state.clone();
+                                    thread::spawn(move || {
+                                        if matches!(
+                                            run_elevated_self(
+                                                ARG_DISABLE_ADMIN_AUTOSTART,
+                                                Some(20_000),
+                                            ),
+                                            Ok(Some(0))
+                                        ) {
+                                            let _ = set_registry_autostart(false);
+                                            let _ = st.mutate_config(|c| {
+                                                c.autostart = false;
+                                                c.elevated_autostart = false;
+                                            });
+                                            notifier.request_tray_refresh();
+                                        }
+                                    });
+                                }
+                            } else {
+                                if set_registry_autostart(false).is_ok() {
+                                    let _ = worker_state.mutate_config(|c| c.autostart = false);
+                                }
+                                notifier.request_tray_refresh();
                             }
+                        } else {
+                            if set_registry_autostart(true).is_ok() {
+                                let _ = worker_state.mutate_config(|c| {
+                                    c.autostart = true;
+                                    c.elevated_autostart = false;
+                                });
+                            }
+                            notifier.request_tray_refresh();
                         }
-                        notifier.request_tray_refresh();
+                    }
+                    "toggle_elevated_autostart" => {
+                        let cur = worker_state.config();
+                        if !cur.elevated_autostart {
+                            if is_process_elevated() {
+                                if let (Ok(exe), Ok(sid)) =
+                                    (std::env::current_exe(), current_user_sid())
+                                {
+                                    if install_admin_task(&exe, &sid).is_ok() {
+                                        let _ = set_registry_autostart(false);
+                                        let _ = worker_state.mutate_config(|c| {
+                                            c.autostart = true;
+                                            c.elevated_autostart = true;
+                                        });
+                                        if worker_state.config().show_toast {
+                                            notifier.request_toast(tr().toast_admin_autostart_on);
+                                        }
+                                    }
+                                }
+                                notifier.request_tray_refresh();
+                            } else if let Ok(sid) = current_user_sid() {
+                                let st = worker_state.clone();
+                                thread::spawn(move || {
+                                    let args = format!("{ARG_ENABLE_ADMIN_AUTOSTART} {sid}");
+                                    // On same-user split-token UAC, the elevated child closes this
+                                    // process via WM_CLOSE and takes over the tray immediately.
+                                    // On separate-admin UAC, the helper exits 0 and we update here.
+                                    if matches!(run_elevated_self(&args, Some(20_000)), Ok(Some(0)))
+                                    {
+                                        let _ = set_registry_autostart(false);
+                                        let _ = st.mutate_config(|c| {
+                                            c.autostart = true;
+                                            c.elevated_autostart = true;
+                                        });
+                                        if st.config().show_toast {
+                                            notifier.request_toast(tr().toast_admin_autostart_on);
+                                        }
+                                        notifier.request_tray_refresh();
+                                    }
+                                });
+                            }
+                        } else if is_process_elevated() {
+                            if uninstall_admin_task().is_ok() {
+                                let _ = set_registry_autostart(true);
+                                let _ = worker_state.mutate_config(|c| {
+                                    c.autostart = true;
+                                    c.elevated_autostart = false;
+                                });
+                                if worker_state.config().show_toast {
+                                    notifier.request_toast(tr().toast_admin_autostart_off);
+                                }
+                            }
+                            notifier.request_tray_refresh();
+                        } else {
+                            let st = worker_state.clone();
+                            thread::spawn(move || {
+                                if matches!(
+                                    run_elevated_self(ARG_DISABLE_ADMIN_AUTOSTART, Some(20_000)),
+                                    Ok(Some(0))
+                                ) {
+                                    let _ = set_registry_autostart(true);
+                                    let _ = st.mutate_config(|c| {
+                                        c.autostart = true;
+                                        c.elevated_autostart = false;
+                                    });
+                                    if st.config().show_toast {
+                                        notifier.request_toast(tr().toast_admin_autostart_off);
+                                    }
+                                    notifier.request_tray_refresh();
+                                }
+                            });
+                        }
                     }
                     "open_data_dir" => {
                         let dir = app_data_dir();
@@ -375,6 +549,9 @@ fn main() {
         .expect("Failed to spawn worker thread");
 
     let mut toast = ToastWindow::new();
+    if takeover_toast && state.config().show_toast {
+        notifier.request_toast(tr().toast_admin_autostart_on);
+    }
 
     msg_win.run_loop(
         || {

@@ -100,6 +100,7 @@ pub struct WatcherStats {
 #[derive(Debug, Clone)]
 pub struct TraySnapshot {
     pub paused: bool,
+    pub is_elevated: bool,
     /// True once a SHA-256 verified model file is ready (either hot-loaded or in low-RAM standby).
     pub model_ready: bool,
     /// True while the ONNX session is actively loaded in memory.
@@ -405,6 +406,7 @@ impl AppState {
         let inner = self.inner.lock().unwrap();
         TraySnapshot {
             paused: inner.paused,
+            is_elevated: crate::autostart::is_process_elevated(),
             model_ready: !inner.verified_models.is_empty(),
             detector_loaded: inner.detector_loaded,
             active_model_id: inner.verified_models.first().map(|(id, _)| id.clone()),

@@ -31,6 +31,8 @@ pub struct AppConfig {
     /// Show a brief non-activating bottom-right native pill toast after auto-redaction or undo.
     pub show_toast: bool,
     pub autostart: bool,
+    /// Use Windows Task Scheduler (`ONLOGON` + `HighestAvailable`) for UAC-free Administrator startup.
+    pub elevated_autostart: bool,
     pub hotkey_undo: String,
     pub hotkey_pause: String,
     /// Automatically unload ONNX session after N seconds of inactivity to keep idle RAM ~15-25 MB.
@@ -76,6 +78,7 @@ impl Default for AppConfig {
             beep_on_redact: false,
             show_toast: true,
             autostart: true,
+            elevated_autostart: false,
             hotkey_undo: DEFAULT_HOTKEY_UNDO.to_string(),
             hotkey_pause: DEFAULT_HOTKEY_PAUSE.to_string(),
             idle_unload_secs: 180,
@@ -103,6 +106,9 @@ impl AppConfig {
         });
         self.selected_model = "v6_s_int8".to_string();
         self.use_directml = false;
+        if self.elevated_autostart {
+            self.autostart = true;
+        }
         if self.language.trim().is_empty() {
             self.language = default_auto_lang();
         }

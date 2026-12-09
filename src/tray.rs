@@ -88,7 +88,7 @@ pub fn format_tooltip(snap: &TraySnapshot) -> String {
 
 pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
     let s = tr();
-    let status_text = if let Some(dl) = &snap.download_message {
+    let mut status_text = if let Some(dl) = &snap.download_message {
         dl.clone()
     } else if let Some(err) = &snap.status_error {
         format!("{}{err}", s.status_error_prefix)
@@ -101,6 +101,9 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
     } else {
         s.status_running.to_string()
     };
+    if snap.is_elevated && snap.download_message.is_none() && snap.status_error.is_none() {
+        status_text = format!("{status_text} · {}", s.status_admin_badge);
+    }
 
     let menu = Menu::new();
     let status_item = MenuItem::with_id("status", status_text, false, None);
@@ -238,6 +241,13 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         snap.config.autostart,
         None,
     );
+    let elevated_autostart_item = CheckMenuItem::with_id(
+        "toggle_elevated_autostart",
+        s.opt_elevated_autostart,
+        true,
+        snap.config.elevated_autostart,
+        None,
+    );
     let open_dir_item = MenuItem::with_id("open_data_dir", s.opt_open_data_dir, true, None);
     more_sub.append_items(&[
         &conf_sub,
@@ -247,6 +257,7 @@ pub fn build_menu(snap: &TraySnapshot) -> Result<Menu> {
         &idle_item,
         &hist_item,
         &autostart_item,
+        &elevated_autostart_item,
         &PredefinedMenuItem::separator(),
         &open_dir_item,
     ])?;
