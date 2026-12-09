@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::detector::{RedactionMode, PRIVACY_CLASSES};
 use crate::hotkeys::{parse_hotkey, DEFAULT_HOTKEY_PAUSE, DEFAULT_HOTKEY_UNDO};
 
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_legacy_version")]
+    pub config_version: u32,
     pub mode: RedactionMode,
     pub strength: u32,
     pub pad: u32,
@@ -39,6 +43,10 @@ pub struct AppConfig {
     pub language: String,
 }
 
+fn default_legacy_version() -> u32 {
+    0
+}
+
 fn default_auto_lang() -> String {
     "auto".to_string()
 }
@@ -51,10 +59,11 @@ fn is_auto_lang(s: &str) -> bool {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             mode: RedactionMode::Blur,
             strength: 16,
             pad: 4,
-            conf_thresh: 0.50,
+            conf_thresh: 0.32,
             class_thresholds: HashMap::new(),
             merge_strips: true,
             min_size: 120,
@@ -137,9 +146,17 @@ pub fn load_config() -> AppConfig {
     let Ok(text) = fs::read_to_string(&path) else {
         return AppConfig::default();
     };
-    serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}'))
+    let mut cfg = serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}'))
         .map(AppConfig::sanitized)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if cfg.config_version < CURRENT_CONFIG_VERSION {
+        if (cfg.conf_thresh - 0.50).abs() < 0.01 {
+            cfg.conf_thresh = 0.32;
+        }
+        cfg.config_version = CURRENT_CONFIG_VERSION;
+        let _ = save_config(&cfg);
+    }
+    cfg
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<()> {

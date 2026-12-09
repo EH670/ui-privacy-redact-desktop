@@ -262,11 +262,11 @@ fn main() {
                         let _ = worker_state.mutate_config(|c| c.mode = mode);
                         notifier.request_tray_refresh();
                     }
-                    "conf_35" | "conf_50" | "conf_65" => {
+                    "conf_25" | "conf_32" | "conf_50" => {
                         let conf = match id.as_str() {
-                            "conf_35" => 0.35,
-                            "conf_65" => 0.65,
-                            _ => 0.50,
+                            "conf_25" => 0.25,
+                            "conf_50" => 0.50,
+                            _ => 0.32,
                         };
                         let _ = worker_state.mutate_config(|c| c.conf_thresh = conf);
                         notifier.request_tray_refresh();
