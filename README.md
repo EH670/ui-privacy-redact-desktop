@@ -1,8 +1,16 @@
 # ui-privacy-redact-desktop
 
-Pure-Rust, zero-frontend, 100% offline **Windows system-tray utility** for automatic screenshot privacy redaction (`ort` ONNX Runtime memory-mapped CPU / optional DirectML + native Win32 clipboard listener).
+Pure-Rust, zero-frontend, 100% offline **Windows system-tray utility** for automatic screenshot privacy redaction (`ort` ONNX Runtime memory-mapped INT8 CPU + native Win32 clipboard listener).
 
-Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/ui-privacy-redact).
+Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/ui-privacy-redact) · [Download Windows x64 Portable Release](https://github.com/EH670/ui-privacy-redact-desktop/releases/latest)
+
+![Auto-Redaction Before and After](assets/showcase_before_after.png)
+
+### Redaction Modes
+![Blur, Mosaic, and Solid Redaction Modes](assets/showcase_modes.png)
+
+### Zero-Disturbance Workflow & Native System Tray
+![Tray Menu and Auto-Redaction Workflow](assets/showcase_tray_workflow.png)
 
 ## Features
 - **Zero WebView / Ultra-Low Memory**:
