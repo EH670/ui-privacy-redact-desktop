@@ -279,9 +279,9 @@ mod dialog {
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetSysColorBrush, SetBkMode, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE,
-        FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
+        CreateFontW, DeleteObject, GetDC, GetDeviceCaps, GetSysColorBrush, ReleaseDC, SetBkMode,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, DEFAULT_CHARSET, DEFAULT_PITCH,
+        FF_DONTCARE, FW_NORMAL, HFONT, LOGPIXELSX, OUT_DEFAULT_PRECIS, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -585,8 +585,21 @@ mod dialog {
             };
             RegisterClassExW(&wc);
 
-            let win_w = 460;
-            let win_h = 232;
+            let dpi = {
+                let hdc = GetDC(null_mut());
+                let val = if !hdc.is_null() {
+                    let d = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+                    ReleaseDC(null_mut(), hdc);
+                    if d > 0 { d } else { 96 }
+                } else {
+                    96
+                };
+                val
+            };
+            let sc = |v: i32| ((v as f64) * (dpi as f64) / 96.0).round() as i32;
+
+            let win_w = sc(464);
+            let win_h = sc(236);
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let pos_x = ((screen_w - win_w) / 2).max(0);
@@ -613,7 +626,7 @@ mod dialog {
 
             let font_face = wide_null("Microsoft YaHei UI");
             let font = CreateFontW(
-                -14,
+                -sc(14),
                 0,
                 0,
                 0,
@@ -630,15 +643,15 @@ mod dialog {
             );
 
             // Row 1: Undo / Toggle redaction
-            create_child("STATIC", "撤回/恢复打码：", 0, 20, 26, 118, 24, hwnd, 0, hinst, font);
+            create_child("STATIC", "撤回/恢复打码：", 0, sc(20), sc(26), sc(118), sc(24), hwnd, 0, hinst, font);
             let btn_undo = create_child(
                 "BUTTON",
                 &display_binding(initial_undo),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                142,
-                20,
-                224,
-                30,
+                sc(142),
+                sc(20),
+                sc(224),
+                sc(30),
                 hwnd,
                 ID_BTN_UNDO_REC,
                 hinst,
@@ -648,10 +661,10 @@ mod dialog {
                 "BUTTON",
                 "清除",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                374,
-                20,
-                56,
-                30,
+                sc(374),
+                sc(20),
+                sc(56),
+                sc(30),
                 hwnd,
                 ID_BTN_UNDO_CLR,
                 hinst,
@@ -659,15 +672,15 @@ mod dialog {
             );
 
             // Row 2: Pause / Resume
-            create_child("STATIC", "暂停/恢复打码：", 0, 20, 72, 118, 24, hwnd, 0, hinst, font);
+            create_child("STATIC", "暂停/恢复打码：", 0, sc(20), sc(72), sc(118), sc(24), hwnd, 0, hinst, font);
             let btn_pause = create_child(
                 "BUTTON",
                 &display_binding(initial_pause),
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                142,
-                66,
-                224,
-                30,
+                sc(142),
+                sc(66),
+                sc(224),
+                sc(30),
                 hwnd,
                 ID_BTN_PAUSE_REC,
                 hinst,
@@ -677,10 +690,10 @@ mod dialog {
                 "BUTTON",
                 "清除",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                374,
-                66,
-                56,
-                30,
+                sc(374),
+                sc(66),
+                sc(56),
+                sc(30),
                 hwnd,
                 ID_BTN_PAUSE_CLR,
                 hinst,
@@ -692,10 +705,10 @@ mod dialog {
                 "STATIC",
                 "点击按钮后按下新组合键；Ctrl+Z 透传不抢占软件撤销，连按两次恢复打码。",
                 0,
-                20,
-                110,
-                420,
-                24,
+                sc(20),
+                sc(110),
+                sc(420),
+                sc(24),
                 hwnd,
                 0,
                 hinst,
@@ -707,10 +720,10 @@ mod dialog {
                 "BUTTON",
                 "恢复默认",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                20,
-                148,
-                92,
-                30,
+                sc(20),
+                sc(148),
+                sc(92),
+                sc(30),
                 hwnd,
                 ID_BTN_RESET,
                 hinst,
@@ -720,10 +733,10 @@ mod dialog {
                 "BUTTON",
                 "保存",
                 WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                244,
-                148,
-                88,
-                30,
+                sc(244),
+                sc(148),
+                sc(88),
+                sc(30),
                 hwnd,
                 ID_BTN_SAVE,
                 hinst,
@@ -733,10 +746,10 @@ mod dialog {
                 "BUTTON",
                 "取消",
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
-                342,
-                148,
-                88,
-                30,
+                sc(342),
+                sc(148),
+                sc(88),
+                sc(30),
                 hwnd,
                 ID_BTN_CANCEL,
                 hinst,

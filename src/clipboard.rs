@@ -112,7 +112,12 @@ mod platform {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_LWIN, VK_MENU,
         VK_RWIN, VK_SHIFT,
@@ -120,12 +125,13 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, MB_OK, MSG,
+        TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MB_OK, MSG,
         WH_KEYBOARD_LL, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+        WM_KEYUP, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
     };
 
     const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
     const OPEN_RETRIES: usize = 12;
     const RETRY_DELAY_MS: u64 = 25;
 
@@ -137,6 +143,33 @@ mod platform {
 
     fn wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Ask Windows to trim idle pages from the process working set after unloading ONNX sessions.
+    pub fn trim_process_memory() {
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    /// Detect whether the Windows taskbar uses Light theme (`SystemUsesLightTheme == 1`).
+    pub fn is_system_light_taskbar() -> bool {
+        let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value_name = wide_null("SystemUsesLightTheme");
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut val as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        status == 0 && val != 0
     }
 
     /// Process-wide Windows named mutex preventing duplicate tray instances.
@@ -179,6 +212,22 @@ mod platform {
         })
     }
 
+    fn clipboard_history_format_id() -> u32 {
+        static CF_HIST: OnceLock<u32> = OnceLock::new();
+        *CF_HIST.get_or_init(|| {
+            let name = wide_null("CanIncludeInClipboardHistory");
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        })
+    }
+
+    fn clipboard_cloud_format_id() -> u32 {
+        static CF_CLOUD: OnceLock<u32> = OnceLock::new();
+        *CF_CLOUD.get_or_init(|| {
+            let name = wide_null("CanUploadClipboardDataToCloud");
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        })
+    }
+
     struct ClipboardLock;
 
     impl ClipboardLock {
@@ -213,12 +262,13 @@ mod platform {
         }
     }
 
-    /// Directly read `PNG` or `CF_DIB` via Win32 API, avoiding `CF_HDROP` shadowing.
+    /// Directly read `PNG`, `CF_DIB`, or `CF_DIBV5` via Win32 API, avoiding `CF_HDROP` shadowing.
     pub fn read_clipboard_image() -> Result<Option<RgbImage>> {
         let cf_png = png_format_id();
         let has_png = cf_png != 0 && unsafe { IsClipboardFormatAvailable(cf_png) } != 0;
         let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB) } != 0;
-        if !has_png && !has_dib {
+        let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5) } != 0;
+        if !has_png && !has_dib && !has_dibv5 {
             return Ok(None);
         }
 
@@ -231,7 +281,7 @@ mod platform {
             let _lock = ClipboardLock::open_with_retry()?;
             let mut found = None;
 
-            let candidates: &[(u32, bool)] = &[(cf_png, true), (CF_DIB, false)];
+            let candidates: &[(u32, bool)] = &[(cf_png, true), (CF_DIB, false), (CF_DIBV5, false)];
             for &(fmt, is_png) in candidates {
                 if fmt == 0 || unsafe { IsClipboardFormatAvailable(fmt) } == 0 {
                     continue;
@@ -293,7 +343,11 @@ mod platform {
     }
 
     /// Write both `CF_DIB` and `PNG` atomically in one `OpenClipboard` / `EmptyClipboard` transaction.
-    pub fn write_clipboard_image(img: &RgbImage) -> Result<u32> {
+    /// When `exclude_history` is true, attaches Windows 10/11 Clipboard History & Cloud Sync exclusion flags.
+    pub fn write_clipboard_image_with_options(
+        img: &RgbImage,
+        exclude_history: bool,
+    ) -> Result<u32> {
         let dib_bytes = encode_dib_bytes(img)?;
         let png_bytes = encode_png_bytes(img)?;
         let cf_png = png_format_id();
@@ -321,9 +375,28 @@ mod platform {
                     return Err(anyhow!("Win32 SetClipboardData(PNG) failed"));
                 }
             }
+
+            if exclude_history {
+                let zero_dword = 0u32.to_le_bytes();
+                for fmt in [clipboard_history_format_id(), clipboard_cloud_format_id()] {
+                    if fmt != 0 {
+                        if let Ok(h_flag) = alloc_global(&zero_dword) {
+                            if unsafe { SetClipboardData(fmt, h_flag) }.is_null() {
+                                unsafe {
+                                    GlobalFree(h_flag);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Ok(get_clipboard_sequence())
+    }
+
+    pub fn write_clipboard_image(img: &RgbImage) -> Result<u32> {
+        write_clipboard_image_with_options(img, false)
     }
 
     static EVENT_TX: OnceLock<Arc<Mutex<Option<Sender<AppEvent>>>>> = OnceLock::new();
@@ -467,6 +540,11 @@ mod platform {
                 }
                 0
             }
+            WM_SETTINGCHANGE => {
+                // Re-adapt tray icon tint whenever user toggles Windows Light/Dark taskbar theme
+                PostMessageW(hwnd, WM_APP_REFRESH_TRAY, 0, 0);
+                0
+            }
             WM_CLOSE => {
                 uninstall_ll_hook();
                 UnregisterHotKey(hwnd, HOTKEY_ID_PAUSE);
@@ -550,8 +628,10 @@ mod platform {
                 };
                 RegisterClassExW(&wc);
 
+                // Use an invisible top-level tool window (instead of HWND_MESSAGE) so it receives
+                // clipboard updates, hotkeys, AND system-wide WM_SETTINGCHANGE theme broadcasts.
                 let hwnd = CreateWindowExW(
-                    0,
+                    WS_EX_TOOLWINDOW,
                     class_name.as_ptr(),
                     class_name.as_ptr(),
                     0,
@@ -559,13 +639,13 @@ mod platform {
                     0,
                     0,
                     0,
-                    HWND_MESSAGE,
+                    null_mut(),
                     null_mut(),
                     hinstance,
                     null(),
                 );
                 if hwnd.is_null() {
-                    return Err(anyhow!("CreateWindowExW(HWND_MESSAGE) failed"));
+                    return Err(anyhow!("CreateWindowExW hidden listener window failed"));
                 }
 
                 if AddClipboardFormatListener(hwnd) == 0 {
@@ -721,6 +801,10 @@ mod platform {
         }
     }
 
+    pub fn trim_process_memory() {}
+    pub fn is_system_light_taskbar() -> bool {
+        false
+    }
     pub fn get_clipboard_sequence() -> u32 {
         0
     }
@@ -728,14 +812,21 @@ mod platform {
     pub fn read_clipboard_image() -> Result<Option<RgbImage>> {
         Ok(None)
     }
-    pub fn write_clipboard_image(_img: &RgbImage) -> Result<u32> {
+    pub fn write_clipboard_image_with_options(
+        _img: &RgbImage,
+        _exclude_history: bool,
+    ) -> Result<u32> {
         Err(anyhow!("Clipboard write is only implemented on Windows"))
+    }
+    pub fn write_clipboard_image(img: &RgbImage) -> Result<u32> {
+        write_clipboard_image_with_options(img, false)
     }
 }
 
 pub use platform::{
-    get_clipboard_sequence, play_notify_beep, read_clipboard_image, write_clipboard_image,
-    MessageWindow, SingleInstanceGuard, UiNotifier,
+    get_clipboard_sequence, is_system_light_taskbar, play_notify_beep, read_clipboard_image,
+    trim_process_memory, write_clipboard_image, write_clipboard_image_with_options, MessageWindow,
+    SingleInstanceGuard, UiNotifier,
 };
 
 #[cfg(test)]

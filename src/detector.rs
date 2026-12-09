@@ -280,6 +280,17 @@ pub struct UIPrivacyDetector {
 
 impl UIPrivacyDetector {
     pub fn load(model_path: impl AsRef<Path>, prefer_directml: bool) -> Result<Self> {
+        Self::load_with_ort_cache(model_path, None, prefer_directml)
+    }
+
+    /// Load model using DirectML (if requested and available) or low-memory CPU.
+    /// When `ort_cache_path` is provided in CPU mode, uses ONNX Runtime's official memory-mapped
+    /// `.ort` FlatBuffers format (~4 MB load delta, ~25 ms cold wake-up, <100 MB peak on `v6_n`).
+    pub fn load_with_ort_cache(
+        model_path: impl AsRef<Path>,
+        ort_cache_path: Option<&Path>,
+        prefer_directml: bool,
+    ) -> Result<Self> {
         let model_path = model_path.as_ref().to_path_buf();
         if !model_path.is_file() {
             return Err(anyhow!("ONNX model file not found: {}", model_path.display()));
@@ -292,17 +303,17 @@ impl UIPrivacyDetector {
                     if Self::warmup_session(&mut sess).is_ok() {
                         (sess, "DirectML".to_string())
                     } else {
-                        let cpu_sess = Self::build_cpu_session(env, &model_path)?;
+                        let cpu_sess = Self::build_cpu_session_auto(env, &model_path, ort_cache_path)?;
                         (cpu_sess, "CPU".to_string())
                     }
                 }
                 Err(_) => {
-                    let cpu_sess = Self::build_cpu_session(env, &model_path)?;
+                    let cpu_sess = Self::build_cpu_session_auto(env, &model_path, ort_cache_path)?;
                     (cpu_sess, "CPU".to_string())
                 }
             }
         } else {
-            let cpu_sess = Self::build_cpu_session(env, &model_path)?;
+            let cpu_sess = Self::build_cpu_session_auto(env, &model_path, ort_cache_path)?;
             (cpu_sess, "CPU".to_string())
         };
 
@@ -314,6 +325,129 @@ impl UIPrivacyDetector {
             provider_name,
             session,
         })
+    }
+
+    /// One-time conversion of a verified `.onnx` file to Level2-optimized `.ort` FlatBuffers format
+    /// so subsequent loads can mmap weights directly from disk without private heap copies.
+    pub fn ensure_ort_mmap_cache(onnx_path: &Path, ort_cache_path: &Path) -> Result<()> {
+        if ort_cache_path.is_file() {
+            let valid_mtime = match (
+                std::fs::metadata(onnx_path).and_then(|m| m.modified()),
+                std::fs::metadata(ort_cache_path).and_then(|m| m.modified()),
+            ) {
+                (Ok(src_t), Ok(dst_t)) => dst_t >= src_t,
+                _ => true,
+            };
+            if valid_mtime {
+                return Ok(());
+            }
+        }
+
+        if let Some(parent) = ort_cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_ort = ort_cache_path.with_extension("ort.tmp");
+        let _ = std::fs::remove_file(&tmp_ort);
+
+        let env = shared_ort_env()?;
+        {
+            use ort::ep::{self, ExecutionProvider};
+            let mut builder = Session::builder(env)
+                .map_err(|e| anyhow!("Session::builder failed: {e}"))?
+                .with_optimization_level(GraphOptimizationLevel::Level2)
+                .map_err(|e| anyhow!("with_optimization_level failed: {e}"))?
+                .with_intra_threads(2)
+                .map_err(|e| anyhow!("with_intra_threads failed: {e}"))?
+                .with_inter_threads(1)
+                .map_err(|e| anyhow!("with_inter_threads failed: {e}"))?
+                .with_memory_pattern(false)
+                .map_err(|e| anyhow!("with_memory_pattern failed: {e}"))?
+                .with_prepacking(false)
+                .map_err(|e| anyhow!("with_prepacking failed: {e}"))?
+                .with_config_entry("session.save_model_format", "ORT")
+                .map_err(|e| anyhow!("save_model_format failed: {e}"))?
+                .with_optimized_model_path(&tmp_ort)
+                .map_err(|e| anyhow!("with_optimized_model_path failed: {e}"))?;
+            ep::CPU::default()
+                .with_arena_allocator(false)
+                .register(&mut builder)
+                .map_err(|e| anyhow!("CPU EP registration failed: {e}"))?;
+            let _sess = builder
+                .commit_from_file(onnx_path)
+                .map_err(|e| anyhow!("ORT cache conversion failed: {e}"))?;
+        }
+
+        if tmp_ort.is_file() {
+            if ort_cache_path.exists() {
+                let _ = std::fs::remove_file(ort_cache_path);
+            }
+            std::fs::rename(&tmp_ort, ort_cache_path)?;
+        }
+        Ok(())
+    }
+
+    fn build_cpu_session_auto(
+        env: &Environment,
+        onnx_path: &Path,
+        ort_cache_path: Option<&Path>,
+    ) -> Result<Session> {
+        if let Some(ort_path) = ort_cache_path {
+            if Self::ensure_ort_mmap_cache(onnx_path, ort_path).is_ok() && ort_path.is_file() {
+                if let Ok(sess) = Self::build_cpu_mmap_ort_session(env, ort_path) {
+                    return Ok(sess);
+                }
+                // Stale or incompatible .ort file: remove and fall back cleanly to .onnx
+                let _ = std::fs::remove_file(ort_path);
+            }
+        }
+        Self::build_cpu_session(env, onnx_path)
+    }
+
+    fn build_cpu_mmap_ort_session(env: &Environment, ort_path: &Path) -> Result<Session> {
+        use ort::ep::{self, ExecutionProvider};
+
+        let threads = std::env::var("ORT_LOWMEM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 4))
+                    .unwrap_or(4)
+            });
+
+        let mut builder = Session::builder(env)
+            .map_err(|e| anyhow!("Session::builder failed: {e}"))?
+            .with_optimization_level(GraphOptimizationLevel::Disable)
+            .map_err(|e| anyhow!("with_optimization_level failed: {e}"))?
+            .with_intra_threads(threads)
+            .map_err(|e| anyhow!("with_intra_threads failed: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("with_inter_threads failed: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow!("with_parallel_execution failed: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow!("with_memory_pattern failed: {e}"))?
+            .with_prepacking(false)
+            .map_err(|e| anyhow!("with_prepacking failed: {e}"))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| anyhow!("with_intra_op_spinning failed: {e}"))?
+            .with_config_entry("session.load_model_format", "ORT")
+            .map_err(|e| anyhow!("load_model_format failed: {e}"))?
+            .with_config_entry("session.use_memory_mapped_ort_model", "1")
+            .map_err(|e| anyhow!("use_memory_mapped_ort_model failed: {e}"))?
+            .with_config_entry("session.use_ort_model_bytes_directly", "1")
+            .map_err(|e| anyhow!("use_ort_model_bytes_directly failed: {e}"))?
+            .with_config_entry("session.use_ort_model_bytes_for_initializers", "1")
+            .map_err(|e| anyhow!("use_ort_model_bytes_for_initializers failed: {e}"))?;
+
+        ep::CPU::default()
+            .with_arena_allocator(false)
+            .register(&mut builder)
+            .map_err(|e| anyhow!("CPU EP registration failed: {e}"))?;
+
+        builder
+            .commit_from_file(ort_path)
+            .map_err(|e| anyhow!("CPU mmap .ort commit_from_file failed: {e}"))
     }
 
     #[cfg(feature = "directml")]
@@ -344,16 +478,46 @@ impl UIPrivacyDetector {
     }
 
     fn build_cpu_session(env: &Environment, model_path: &Path) -> Result<Session> {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(4);
+        use ort::ep::{self, ExecutionProvider};
 
-        Session::builder(env)
+        let threads = std::env::var("ORT_LOWMEM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(1, 4))
+                    .unwrap_or(4)
+            });
+
+        // Low-memory CPU tuning:
+        // - Level2 (Extended) runs Conv+BN/Add fusions without Level3's NCHWc layout buffer overhead (-11 MB)
+        // - DisableCpuMemArena + memory_pattern(false) prevents BFC power-of-2 bucket hoarding (-60 MB)
+        // - prepacking(false) + device_allocated_initializers avoids duplicating weight copies
+        let mut builder = Session::builder(env)
             .map_err(|e| anyhow!("Session::builder failed: {e}"))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .with_optimization_level(GraphOptimizationLevel::Level2)
             .map_err(|e| anyhow!("with_optimization_level failed: {e}"))?
             .with_intra_threads(threads)
             .map_err(|e| anyhow!("with_intra_threads failed: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("with_inter_threads failed: {e}"))?
+            .with_parallel_execution(false)
+            .map_err(|e| anyhow!("with_parallel_execution failed: {e}"))?
+            .with_memory_pattern(false)
+            .map_err(|e| anyhow!("with_memory_pattern failed: {e}"))?
+            .with_prepacking(false)
+            .map_err(|e| anyhow!("with_prepacking failed: {e}"))?
+            .with_device_allocated_initializers()
+            .map_err(|e| anyhow!("with_device_allocated_initializers failed: {e}"))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| anyhow!("with_intra_op_spinning failed: {e}"))?;
+
+        ep::CPU::default()
+            .with_arena_allocator(false)
+            .register(&mut builder)
+            .map_err(|e| anyhow!("CPU EP registration failed: {e}"))?;
+
+        builder
             .commit_from_file(model_path)
             .map_err(|e| anyhow!("CPU commit_from_file failed: {e}"))
     }
@@ -389,7 +553,19 @@ impl UIPrivacyDetector {
 
     pub fn detect(&mut self, img: &RgbImage, opts: &DetectOptions) -> Result<(Vec<Detection>, f64)> {
         let (orig_w, orig_h) = img.dimensions();
+        let lb = letterbox(img, self.imgsz);
+        self.detect_letterboxed(lb, orig_w, orig_h, opts)
+    }
 
+    /// Run detection from a pre-built `LetterboxResult` so the caller can drop the full-resolution
+    /// source image BEFORE `session.run()` executes (decoupling image RAM from ONNX activation peak).
+    pub fn detect_letterboxed(
+        &mut self,
+        lb: LetterboxResult,
+        orig_w: u32,
+        orig_h: u32,
+        opts: &DetectOptions,
+    ) -> Result<(Vec<Detection>, f64)> {
         let mut eff_thresholds: HashMap<&str, f32> = PRIVACY_CLASSES
             .iter()
             .map(|(_, name, _)| (*name, opts.conf_thresh))
@@ -407,33 +583,35 @@ impl UIPrivacyDetector {
             .fold(opts.conf_thresh, f32::min);
 
         let t0 = Instant::now();
-        let lb = letterbox(img, self.imgsz);
-        let tensor = Tensor::from_array((
-            [1usize, 3, lb.target as usize, lb.target as usize],
-            lb.tensor_data.into_boxed_slice(),
-        ))
-        .map_err(|e| anyhow!("Failed to build input tensor: {e}"))?;
+        let scale = lb.scale;
+        let pad_w = lb.pad_w;
+        let pad_h = lb.pad_h;
+        let target = lb.target as usize;
+        let tensor = Tensor::from_array(([1usize, 3, target, target], lb.tensor_data.into_boxed_slice()))
+            .map_err(|e| anyhow!("Failed to build input tensor: {e}"))?;
 
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => tensor])
-            .map_err(|e| anyhow!("ONNX inference failed: {e}"))?;
-
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("Failed to extract output tensor: {e}"))?;
+        let (dims, raw_vec) = {
+            let outputs = self
+                .session
+                .run(ort::inputs![self.input_name.as_str() => tensor])
+                .map_err(|e| anyhow!("ONNX inference failed: {e}"))?;
+            let (shape, data) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("Failed to extract output tensor: {e}"))?;
+            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+            (dims, data.to_vec())
+        };
 
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
-        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
         let dets = decode_output(
             &dims,
-            data,
+            &raw_vec,
             orig_w,
             orig_h,
-            lb.scale,
-            lb.pad_w,
-            lb.pad_h,
+            scale,
+            pad_w,
+            pad_h,
             min_thresh,
             opts,
             &eff_thresholds,
@@ -596,8 +774,20 @@ pub fn redact_image(
     strength: u32,
     pad: u32,
 ) -> RgbImage {
+    let mut out = image.clone();
+    redact_image_in_place(&mut out, detections, mode, strength, pad);
+    out
+}
+
+pub fn redact_image_in_place(
+    out: &mut RgbImage,
+    detections: &[Detection],
+    mode: RedactionMode,
+    strength: u32,
+    pad: u32,
+) {
     let boxes: Vec<[i32; 4]> = detections.iter().map(|d| d.bbox).collect();
-    redact_boxes(image, &boxes, mode, strength, pad)
+    redact_boxes_in_place(out, &boxes, mode, strength, pad);
 }
 
 pub fn redact_boxes(
@@ -608,6 +798,17 @@ pub fn redact_boxes(
     pad: u32,
 ) -> RgbImage {
     let mut out = image.clone();
+    redact_boxes_in_place(&mut out, boxes, mode, strength, pad);
+    out
+}
+
+pub fn redact_boxes_in_place(
+    out: &mut RgbImage,
+    boxes: &[[i32; 4]],
+    mode: RedactionMode,
+    strength: u32,
+    pad: u32,
+) {
     let (w, h) = out.dimensions();
     let w_i = w as i32;
     let h_i = h as i32;
@@ -634,7 +835,7 @@ pub fn redact_boxes(
                 }
             }
             RedactionMode::Mosaic => {
-                let region = imageops::crop_imm(&out, x1, y1, rw, rh).to_image();
+                let region = imageops::crop_imm(out, x1, y1, rw, rh).to_image();
                 let block = strength.max(6);
                 let sw = (rw / block).max(1);
                 let sh = (rh / block).max(1);
@@ -643,7 +844,7 @@ pub fn redact_boxes(
                 let _ = out.copy_from(&pixelated, x1, y1);
             }
             RedactionMode::Blur => {
-                let region = imageops::crop_imm(&out, x1, y1, rw, rh).to_image();
+                let region = imageops::crop_imm(out, x1, y1, rw, rh).to_image();
                 let blurred = if strength == 0 {
                     region
                 } else {
@@ -653,8 +854,6 @@ pub fn redact_boxes(
             }
         }
     }
-
-    out
 }
 
 #[cfg(test)]
@@ -834,5 +1033,30 @@ mod tests {
         let (cpu_dets, cpu_ms) = cpu_detector.detect(&ide_img, &opts).unwrap();
         println!("CPU sample_ai_ide.png: {cpu_ms:.2} ms -> {cpu_dets:?}");
         assert_eq!(cpu_dets.len(), 2);
+
+        // Verify memory-mapped .ort cache produces identical detections to .onnx
+        let tmp_ort = std::env::temp_dir().join(format!(
+            "ui_privacy_test_v6_s_{}.opt2.ort",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_ort);
+        let mut mmap_detector = UIPrivacyDetector::load_with_ort_cache(
+            &model_path,
+            Some(&tmp_ort),
+            false,
+        )
+        .expect("Failed to load CPU mmap .ort session");
+        assert!(tmp_ort.is_file(), "expected .opt2.ort cache to be created");
+        assert_eq!(mmap_detector.provider_name, "CPU");
+        let (mmap_dets, mmap_ms) = mmap_detector.detect(&ide_img, &opts).unwrap();
+        println!("CPU mmap .ort sample_ai_ide.png: {mmap_ms:.2} ms -> {mmap_dets:?}");
+        assert_eq!(mmap_dets.len(), cpu_dets.len());
+        for (a, b) in mmap_dets.iter().zip(cpu_dets.iter()) {
+            assert_eq!(a.category, b.category);
+            assert!((a.confidence - b.confidence).abs() <= 0.01);
+            assert!(box_iou(a.bbox, b.bbox) >= 0.98);
+        }
+        drop(mmap_detector);
+        let _ = std::fs::remove_file(&tmp_ort);
     }
 }

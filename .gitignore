@@ -9,6 +9,8 @@ dist/
 
 # Local model caches & binaries
 *.onnx
+*.ort
+*.ort.tmp
 *.pt
 *.zip
 *.msi

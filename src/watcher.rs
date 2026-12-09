@@ -1,20 +1,22 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use image::RgbImage;
+use anyhow::{anyhow, Context, Result};
+use image::{ImageFormat, RgbImage};
 use sha2::{Digest, Sha256};
 
 use crate::clipboard::{
-    get_clipboard_sequence, play_notify_beep, read_clipboard_image, write_clipboard_image,
-    HotkeyStatus,
+    encode_png_bytes, get_clipboard_sequence, play_notify_beep, read_clipboard_image,
+    trim_process_memory, write_clipboard_image_with_options, HotkeyStatus,
 };
 use crate::config::{save_config, AppConfig};
 use crate::detector::{
-    merge_horizontal_tab_strips, redact_image, DetectOptions, Detection, UIPrivacyDetector,
+    letterbox, merge_horizontal_tab_strips, redact_image_in_place, DetectOptions, Detection,
+    UIPrivacyDetector,
 };
-use crate::manifest::{DownloadProgress, ModelEntry, ModelManifest};
+use crate::manifest::{cached_ort_mmap_path, DownloadProgress, ModelEntry, ModelManifest};
 
 const MAX_SEEN_HASHES: usize = 32;
 
@@ -31,7 +33,10 @@ pub struct WatcherStats {
 #[derive(Debug, Clone)]
 pub struct TraySnapshot {
     pub paused: bool,
-    pub detector_ready: bool,
+    /// True once a SHA-256 verified model file is ready (either hot-loaded or in low-RAM standby).
+    pub model_ready: bool,
+    /// True while the ONNX session is actively loaded in memory.
+    pub detector_loaded: bool,
     pub active_model_id: Option<String>,
     pub active_provider: String,
     pub status_error: Option<String>,
@@ -48,7 +53,7 @@ pub struct TraySnapshot {
 pub enum WatchOutcome {
     Ignored,
     SkippedSmall,
-    Clean,
+    Clean { woke_detector: bool },
     Redacted { count: usize, inference_ms: f64 },
     Error(String),
 }
@@ -112,22 +117,23 @@ pub fn filter_and_merge_detections(
     filtered
 }
 
+/// Compact PNG-compressed undo/redo screenshot pair (~0.3-1.2 MB instead of ~25-50 MB raw RGB).
 struct LastRedactionPair {
-    original: RgbImage,
+    original_png: Vec<u8>,
     original_fp: String,
-    redacted: RgbImage,
+    redacted_png: Vec<u8>,
     redacted_fp: String,
-    /// `false` = clipboard holds redacted image; `true` = toggled back to original.
     showing_original: bool,
-    /// Last clipboard sequence number written by us for this screenshot pair.
     managed_seq: u32,
 }
 
 struct RuntimeInner {
     config: AppConfig,
     paused: bool,
-    active_model_id: Option<String>,
+    verified_model: Option<(String, PathBuf)>,
+    detector_loaded: bool,
     active_provider: String,
+    last_infer_at: Option<Instant>,
     status_error: Option<String>,
     download_message: Option<String>,
     hotkeys: HotkeyStatus,
@@ -152,8 +158,10 @@ impl AppState {
             inner: Mutex::new(RuntimeInner {
                 config,
                 paused: false,
-                active_model_id: None,
-                active_provider: "None".to_string(),
+                verified_model: None,
+                detector_loaded: false,
+                active_provider: "待命".to_string(),
+                last_infer_at: None,
                 status_error: None,
                 download_message: None,
                 hotkeys: HotkeyStatus::default(),
@@ -203,41 +211,121 @@ impl AppState {
         }
     }
 
-    pub fn load_verified_model_path(
+    /// Register a SHA-256 verified model. When `preload == false` (idle sleep enabled), keeps
+    /// memory at ~15-20 MB until the first screenshot arrives; when `preload == true`, loads immediately.
+    pub fn register_verified_model(
         &self,
         model_id: &str,
         path: &Path,
         prefer_directml: bool,
+        preload: bool,
     ) -> Result<String> {
-        let det = UIPrivacyDetector::load(path, prefer_directml)?;
-        let provider = det.provider_name.clone();
+        let path_buf = path.to_path_buf();
+        let ort_cache = cached_ort_mmap_path(&path_buf);
 
-        {
-            let mut det_guard = self
-                .detector
-                .lock()
-                .map_err(|_| anyhow!("detector lock poisoned"))?;
-            *det_guard = Some(det);
+        // Pre-generate the memory-mapped .ort cache once in the background if using CPU mode
+        if !prefer_directml {
+            let _ = UIPrivacyDetector::ensure_ort_mmap_cache(&path_buf, &ort_cache);
         }
 
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.active_model_id = Some(model_id.to_string());
-            inner.active_provider = provider.clone();
-            inner.status_error = None;
-            inner.download_message = None;
-            inner.config.selected_model = model_id.to_string();
-            let _ = save_config(&inner.config);
+        if preload {
+            let det = UIPrivacyDetector::load_with_ort_cache(
+                &path_buf,
+                Some(&ort_cache),
+                prefer_directml,
+            )?;
+            let provider = det.provider_name.clone();
+            {
+                let mut det_guard = self
+                    .detector
+                    .lock()
+                    .map_err(|_| anyhow!("detector lock poisoned"))?;
+                *det_guard = Some(det);
+            }
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.verified_model = Some((model_id.to_string(), path_buf));
+                inner.detector_loaded = true;
+                inner.active_provider = provider.clone();
+                inner.last_infer_at = Some(Instant::now());
+                inner.status_error = None;
+                inner.download_message = None;
+                inner.config.selected_model = model_id.to_string();
+                let _ = save_config(&inner.config);
+            }
+            Ok(provider)
+        } else {
+            // Drop any previously loaded session so switching model/provider immediately frees RAM/VRAM
+            {
+                let mut det_guard = self
+                    .detector
+                    .lock()
+                    .map_err(|_| anyhow!("detector lock poisoned"))?;
+                *det_guard = None;
+            }
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.verified_model = Some((model_id.to_string(), path_buf));
+                inner.detector_loaded = false;
+                inner.active_provider = if prefer_directml {
+                    "DirectML 待命".to_string()
+                } else {
+                    "CPU 待命".to_string()
+                };
+                inner.last_infer_at = None;
+                inner.status_error = None;
+                inner.download_message = None;
+                inner.config.selected_model = model_id.to_string();
+                let _ = save_config(&inner.config);
+            }
+            trim_process_memory();
+            Ok("Standby".to_string())
+        }
+    }
+
+    /// Release ONNX session & trim process working set if idle longer than `idle_unload_secs`.
+    pub fn unload_if_idle(&self) -> bool {
+        let should_unload = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.detector_loaded || inner.config.idle_unload_secs == 0 {
+                false
+            } else {
+                inner
+                    .last_infer_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(inner.config.idle_unload_secs))
+                    .unwrap_or(true)
+            }
+        };
+
+        if !should_unload {
+            return false;
         }
 
-        Ok(provider)
+        // Acquire detector lock only if idle (never block active inference)
+        if let Ok(mut det_guard) = self.detector.try_lock() {
+            if det_guard.is_some() {
+                *det_guard = None;
+                drop(det_guard);
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.detector_loaded = false;
+                    inner.active_provider = if inner.config.use_directml {
+                        "DirectML 休眠".to_string()
+                    } else {
+                        "CPU 休眠".to_string()
+                    };
+                }
+                trim_process_memory();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn snapshot(&self) -> TraySnapshot {
         let inner = self.inner.lock().unwrap();
         TraySnapshot {
             paused: inner.paused,
-            detector_ready: inner.active_model_id.is_some(),
-            active_model_id: inner.active_model_id.clone(),
+            model_ready: inner.verified_model.is_some(),
+            detector_loaded: inner.detector_loaded,
+            active_model_id: inner.verified_model.as_ref().map(|(id, _)| id.clone()),
             active_provider: inner.active_provider.clone(),
             status_error: inner.status_error.clone(),
             download_message: inner.download_message.clone(),
@@ -273,7 +361,6 @@ impl AppState {
         let mut inner = self.inner.lock().unwrap();
         inner.paused = !inner.paused;
         if !inner.paused {
-            // Sync clipboard sequence so screenshots copied while paused are NOT retroactively redacted.
             inner.last_seq = Some(get_clipboard_sequence());
         }
         inner.paused
@@ -281,10 +368,8 @@ impl AppState {
 
     /// Toggle the last redacted screenshot between unredacted original and redacted version.
     ///
-    /// - 1st press: redacted -> original (`Ok(Some(true))`)
+    /// - 1st press: redacted -> original (`Ok(Some(true))`, marked excluded from `Win+V` history if enabled)
     /// - 2nd press: original -> redacted (`Ok(Some(false))`)
-    /// - When `require_active_clipboard` is true (used for pass-through `Ctrl+Z`), skips toggling
-    ///   if the user has already copied something else to the clipboard.
     pub fn toggle_last_redaction(&self, require_active_clipboard: bool) -> Result<Option<bool>> {
         let cur_seq = if require_active_clipboard {
             Some(get_clipboard_sequence())
@@ -292,7 +377,7 @@ impl AppState {
             None
         };
 
-        let (target_img, next_showing_original, beep) = {
+        let (target_png, next_showing_original, beep, exclude_hist) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(pair) = inner.last_pair.as_ref() else {
                 return Ok(None);
@@ -303,17 +388,21 @@ impl AppState {
                 }
             }
             let next_original = !pair.showing_original;
-            let (img, fp) = if next_original {
-                (pair.original.clone(), pair.original_fp.clone())
+            let (png, fp) = if next_original {
+                (pair.original_png.clone(), pair.original_fp.clone())
             } else {
-                (pair.redacted.clone(), pair.redacted_fp.clone())
+                (pair.redacted_png.clone(), pair.redacted_fp.clone())
             };
-            // Arm hash guard BEFORE writing back so our own write never re-triggers detection
             inner.seen_hashes.remember(fp);
-            (img, next_original, inner.config.beep_on_redact)
+            let exclude_hist = next_original && inner.config.exclude_clipboard_history;
+            (png, next_original, inner.config.beep_on_redact, exclude_hist)
         };
 
-        let new_seq = write_clipboard_image(&target_img)?;
+        let target_img = image::load_from_memory_with_format(&target_png, ImageFormat::Png)
+            .context("Failed to decode cached PNG for undo toggle")?
+            .to_rgb8();
+
+        let new_seq = write_clipboard_image_with_options(&target_img, exclude_hist)?;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.last_seq = Some(new_seq);
@@ -332,7 +421,7 @@ impl AppState {
     }
 
     pub fn handle_clipboard_update(&self, seq: u32) -> WatchOutcome {
-        let cfg = {
+        let (cfg, verified_model) = {
             let mut inner = self.inner.lock().unwrap();
             if inner.paused {
                 inner.last_seq = Some(seq);
@@ -342,7 +431,7 @@ impl AppState {
                 return WatchOutcome::Ignored;
             }
             inner.last_seq = Some(seq);
-            inner.config.clone()
+            (inner.config.clone(), inner.verified_model.clone())
         };
 
         let img = match read_clipboard_image() {
@@ -372,6 +461,17 @@ impl AppState {
             inner.stats.checked += 1;
         }
 
+        // Decouple image memory from ONNX activation peak:
+        // 1. Compact-encode original PNG + build 960x960 letterbox tensor
+        // 2. Drop full-resolution RGB `img` BEFORE `session.run()` executes!
+        let target_imgsz = self
+            .model_entry(&cfg.selected_model)
+            .map(|m| m.imgsz)
+            .unwrap_or(960);
+        let lb = letterbox(&img, target_imgsz);
+        let original_png = encode_png_bytes(&img).unwrap_or_default();
+        drop(img);
+
         let opts = DetectOptions {
             conf_thresh: cfg.conf_thresh,
             iou_thresh: 0.45,
@@ -380,12 +480,41 @@ impl AppState {
             merge_strips: cfg.merge_strips,
         };
 
+        // Lazy-load memory-mapped .ort session on demand if currently unloaded/sleeping
+        let mut woke_detector = false;
         let (dets, ms) = {
             let mut det_guard = self.detector.lock().unwrap();
-            let Some(det) = det_guard.as_mut() else {
-                return WatchOutcome::Ignored;
-            };
-            match det.detect(&img, &opts) {
+            if det_guard.is_none() {
+                let Some((_, model_path)) = verified_model else {
+                    return WatchOutcome::Ignored;
+                };
+                let ort_cache = cached_ort_mmap_path(&model_path);
+                match UIPrivacyDetector::load_with_ort_cache(
+                    &model_path,
+                    Some(&ort_cache),
+                    cfg.use_directml,
+                ) {
+                    Ok(loaded) => {
+                        let provider = loaded.provider_name.clone();
+                        *det_guard = Some(loaded);
+                        woke_detector = true;
+                        if let Ok(mut inner) = self.inner.lock() {
+                            inner.detector_loaded = true;
+                            inner.active_provider = provider;
+                            inner.status_error = None;
+                        }
+                    }
+                    Err(err) => {
+                        drop(det_guard);
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.stats.errors += 1;
+                        inner.status_error = Some(format!("模型唤醒失败: {err}"));
+                        return WatchOutcome::Error(format!("Lazy ONNX load failed: {err}"));
+                    }
+                }
+            }
+            let det = det_guard.as_mut().unwrap();
+            match det.detect_letterboxed(lb, w, h, &opts) {
                 Ok(res) => res,
                 Err(err) => {
                     drop(det_guard);
@@ -396,37 +525,55 @@ impl AppState {
             }
         };
 
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.last_infer_at = Some(Instant::now());
+        }
+
         // Zero-detection passthrough: leave clipboard completely untouched!
         if dets.is_empty() {
             let mut inner = self.inner.lock().unwrap();
             inner.stats.clean += 1;
-            return WatchOutcome::Clean;
+            trim_process_memory();
+            return WatchOutcome::Clean { woke_detector };
         }
 
-        let redacted = redact_image(&img, &dets, cfg.mode, cfg.strength, cfg.pad);
-        let redacted_fp = image_fingerprint(&redacted);
+        // Decode original PNG once and redact strictly IN-PLACE (zero full-image duplicate copy!)
+        let mut img = match image::load_from_memory_with_format(&original_png, ImageFormat::Png) {
+            Ok(d) => d.to_rgb8(),
+            Err(err) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.stats.errors += 1;
+                return WatchOutcome::Error(format!("Failed to decode buffered original PNG: {err}"));
+            }
+        };
+        redact_image_in_place(&mut img, &dets, cfg.mode, cfg.strength, cfg.pad);
+        let redacted_fp = image_fingerprint(&img);
 
-        // Arm hash guard BEFORE writing back to prevent re-trigger loop
         {
             let mut inner = self.inner.lock().unwrap();
             inner.seen_hashes.remember(redacted_fp.clone());
         }
 
-        match write_clipboard_image(&redacted) {
+        match write_clipboard_image_with_options(&img, false) {
             Ok(new_seq) => {
+                let redacted_png = encode_png_bytes(&img).unwrap_or_default();
+                drop(img);
                 {
                     let mut inner = self.inner.lock().unwrap();
                     inner.last_seq = Some(new_seq);
-                    inner.last_pair = Some(LastRedactionPair {
-                        original: img,
-                        original_fp: fp,
-                        redacted,
-                        redacted_fp,
-                        showing_original: false,
-                        managed_seq: new_seq,
-                    });
+                    if !original_png.is_empty() && !redacted_png.is_empty() {
+                        inner.last_pair = Some(LastRedactionPair {
+                            original_png,
+                            original_fp: fp,
+                            redacted_png,
+                            redacted_fp,
+                            showing_original: false,
+                            managed_seq: new_seq,
+                        });
+                    }
                     inner.stats.redacted += 1;
                 }
+                trim_process_memory();
                 if cfg.beep_on_redact {
                     play_notify_beep();
                 }
@@ -489,7 +636,7 @@ mod tests {
         assert!((clean.conf_thresh - 0.15).abs() < 1e-6);
         assert_eq!(clean.min_size, 16);
         assert_eq!(clean.categories, vec!["chat_sidebar".to_string()]);
-        assert_eq!(clean.selected_model, "v6_s");
+        assert_eq!(clean.selected_model, "v6_n");
 
         let state = AppState::new(manifest, clean);
         assert!(!state.snapshot().paused);
@@ -514,19 +661,17 @@ mod tests {
             inner.last_pair = Some(LastRedactionPair {
                 original_fp: image_fingerprint(&orig),
                 redacted_fp: image_fingerprint(&red),
-                original: orig,
-                redacted: red,
+                original_png: encode_png_bytes(&orig).unwrap(),
+                redacted_png: encode_png_bytes(&red).unwrap(),
                 showing_original: false,
                 managed_seq: 999999,
             });
         }
 
-        // Initially showing redacted
         let snap0 = state.snapshot();
         assert!(snap0.has_last_original);
         assert!(!snap0.last_showing_original);
 
-        // When require_active_clipboard=true and clipboard seq doesn't match managed_seq, no-op!
         assert_eq!(state.toggle_last_redaction(true).unwrap(), None);
         assert!(!state.snapshot().last_showing_original);
     }

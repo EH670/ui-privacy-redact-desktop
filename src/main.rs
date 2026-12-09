@@ -60,18 +60,19 @@ fn spawn_model_loader(
             }
         };
 
-        let prefer_directml = state.config().use_directml;
+        let cfg = state.config();
+        let preload = cfg.idle_unload_secs == 0;
         let load_state = state.clone();
         let load_id = entry.id.clone();
         let load_res = tokio::task::spawn_blocking(move || {
-            load_state.load_verified_model_path(&load_id, &path, prefer_directml)
+            load_state.register_verified_model(&load_id, &path, cfg.use_directml, preload)
         })
         .await;
 
         match load_res {
             Ok(Ok(provider)) => {
                 println!(
-                    "[ui-privacy-redact] Model {} active ({provider}).",
+                    "[ui-privacy-redact] Model {} ready ({provider}).",
                     entry.id
                 );
             }
@@ -88,15 +89,15 @@ fn spawn_model_loader(
 }
 
 fn main() {
-    // Prevent duplicate tray icons
-    let _single_instance = match SingleInstanceGuard::acquire("Local\\UIPrivacyRedactDesktopSingleInstance") {
-        Ok(Some(guard)) => guard,
-        Ok(None) => return,
-        Err(err) => {
-            eprintln!("[ui-privacy-redact] Single instance check error: {err}");
-            return;
-        }
-    };
+    let _single_instance =
+        match SingleInstanceGuard::acquire("Local\\UIPrivacyRedactDesktopSingleInstance") {
+            Ok(Some(guard)) => guard,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("[ui-privacy-redact] Single instance check error: {err}");
+                return;
+            }
+        };
 
     let manifest = load_manifest().expect("embedded models-manifest.json must be valid");
     let mut cfg = load_config();
@@ -112,21 +113,20 @@ fn main() {
     let state = Arc::new(AppState::new(manifest, cfg));
     let (tx, rx) = mpsc::channel::<AppEvent>();
 
-    // Create hidden Win32 message-only window on main thread for clipboard & hotkeys
-    let (msg_win, notifier, hk_status) = match MessageWindow::create(tx.clone(), initial_pause, initial_undo) {
-        Ok(v) => v,
-        Err(err) => {
-            eprintln!("[ui-privacy-redact] Failed to create Win32 message window: {err}");
-            return;
-        }
-    };
+    let (msg_win, notifier, hk_status) =
+        match MessageWindow::create(tx.clone(), initial_pause, initial_undo) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("[ui-privacy-redact] Failed to create Win32 message window: {err}");
+                return;
+            }
+        };
     state.set_hotkeys(hk_status);
     println!(
         "[ui-privacy-redact] Started | hotkeys pause={} restore={}",
         hk_status.pause, hk_status.restore
     );
 
-    // Route native tray menu clicks straight into worker channel
     let menu_tx = std::sync::Mutex::new(tx.clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
         if let Ok(guard) = menu_tx.lock() {
@@ -134,7 +134,6 @@ fn main() {
         }
     })));
 
-    // Create native system tray icon on main thread
     let mut tray = match TrayController::new(&state.snapshot()) {
         Ok(t) => t,
         Err(err) => {
@@ -143,7 +142,6 @@ fn main() {
         }
     };
 
-    // Background Tokio runtime for async SHA-256 model download & reload
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -151,11 +149,9 @@ fn main() {
         .expect("Failed to start Tokio runtime");
     let rt_handle = rt.handle().clone();
 
-    // Auto-load cached model or download + verify SHA-256 on first run
     let initial_model = state.selected_model_entry().id;
     spawn_model_loader(&rt_handle, state.clone(), notifier, initial_model);
 
-    // Background worker handling clipboard events, hotkeys, and tray menu clicks
     let worker_state = state.clone();
     let worker_rt = rt_handle.clone();
     let worker_join = thread::Builder::new()
@@ -197,11 +193,16 @@ fn main() {
                         );
                         notifier.request_tray_refresh();
                     }
+                    WatchOutcome::Clean { woke_detector } => {
+                        if woke_detector {
+                            notifier.request_tray_refresh();
+                        }
+                    }
                     WatchOutcome::Error(err) => {
                         eprintln!("[ui-privacy-redact] {err}");
                         notifier.request_tray_refresh();
                     }
-                    WatchOutcome::Clean | WatchOutcome::SkippedSmall | WatchOutcome::Ignored => {}
+                    WatchOutcome::SkippedSmall | WatchOutcome::Ignored => {}
                 },
                 AppEvent::Menu(id) => match id.as_str() {
                     "undo_redact" => {
@@ -225,11 +226,34 @@ fn main() {
                         let _ = worker_state.mutate_config(|c| c.mode = mode);
                         notifier.request_tray_refresh();
                     }
+                    "conf_35" | "conf_50" | "conf_65" => {
+                        let conf = match id.as_str() {
+                            "conf_35" => 0.35,
+                            "conf_65" => 0.65,
+                            _ => 0.50,
+                        };
+                        let _ = worker_state.mutate_config(|c| c.conf_thresh = conf);
+                        notifier.request_tray_refresh();
+                    }
                     "toggle_directml" => {
                         let _ = worker_state.mutate_config(|c| c.use_directml = !c.use_directml);
                         notifier.request_tray_refresh();
                         let model_id = worker_state.selected_model_entry().id;
                         spawn_model_loader(&worker_rt, worker_state.clone(), notifier, model_id);
+                    }
+                    "toggle_idle_unload" => {
+                        let _ = worker_state.mutate_config(|c| {
+                            c.idle_unload_secs = if c.idle_unload_secs > 0 { 0 } else { 180 };
+                        });
+                        notifier.request_tray_refresh();
+                        let model_id = worker_state.selected_model_entry().id;
+                        spawn_model_loader(&worker_rt, worker_state.clone(), notifier, model_id);
+                    }
+                    "toggle_exclude_history" => {
+                        let _ = worker_state.mutate_config(|c| {
+                            c.exclude_clipboard_history = !c.exclude_clipboard_history
+                        });
+                        notifier.request_tray_refresh();
                     }
                     "toggle_beep" => {
                         let _ = worker_state.mutate_config(|c| c.beep_on_redact = !c.beep_on_redact);
@@ -280,9 +304,10 @@ fn main() {
                 },
             };
 
-            while let Ok(first) = rx.recv() {
-                match first {
-                    AppEvent::ClipboardUpdate { mut seq } => {
+            // Wake every 15s while idle to check whether the ONNX session can be unloaded to save RAM
+            loop {
+                match rx.recv_timeout(Duration::from_secs(15)) {
+                    Ok(AppEvent::ClipboardUpdate { mut seq }) => {
                         let mut deferred = Vec::new();
                         loop {
                             match rx.recv_timeout(Duration::from_millis(35)) {
@@ -301,19 +326,25 @@ fn main() {
                             }
                         }
                     }
-                    other => {
+                    Ok(other) => {
                         let is_quit = matches!(&other, AppEvent::Menu(id) if id == "quit");
                         handle_event(other);
                         if is_quit {
                             return;
                         }
                     }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if worker_state.unload_if_idle() {
+                            println!("[ui-privacy-redact] Unloaded idle ONNX session to save memory.");
+                            notifier.request_tray_refresh();
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         })
         .expect("Failed to spawn worker thread");
 
-    // Run native Win32 message loop until Quit
     msg_win.run_loop(
         || {
             tray.refresh(&state.snapshot());
@@ -323,7 +354,6 @@ fn main() {
             let old_pause = parse_hotkey(&cur_cfg.hotkey_pause).ok().flatten();
             let old_undo = parse_hotkey(&cur_cfg.hotkey_undo).ok().flatten();
 
-            // Suspend global hotkeys while recording so current bindings can be re-pressed cleanly
             win.suspend_hotkeys();
 
             let mut applied_status = None;
@@ -367,14 +397,12 @@ fn main() {
                 }
                 notifier.request_tray_refresh();
             } else {
-                // Cancelled: restore previous hotkeys
                 let st = win.apply_hotkeys(old_pause, old_undo);
                 state.set_hotkeys(st);
             }
         },
     );
 
-    // Clean teardown: drop tray icon immediately, stop worker, drop runtime
     drop(tray);
     drop(tx);
     let _ = worker_join.join();

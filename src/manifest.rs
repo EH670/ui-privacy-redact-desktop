@@ -58,6 +58,14 @@ pub fn cached_model_path(entry: &ModelEntry) -> PathBuf {
     models_cache_dir().join(&entry.filename)
 }
 
+pub fn cached_ort_mmap_path(onnx_path: &Path) -> PathBuf {
+    let stem = onnx_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    onnx_path.with_file_name(format!("{stem}.opt2.ort"))
+}
+
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
