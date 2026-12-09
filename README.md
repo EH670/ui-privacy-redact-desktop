@@ -4,13 +4,7 @@ Pure-Rust, zero-frontend, 100% offline **Windows system-tray utility** for autom
 
 Powered by ONNX models from [EH670/ui-privacy-redact](https://github.com/EH670/ui-privacy-redact) · [Download Windows x64 Portable Release](https://github.com/EH670/ui-privacy-redact-desktop/releases/latest)
 
-![Auto-Redaction Before and After](assets/showcase_before_after.png)
-
-### Redaction Modes
-![Blur, Mosaic, and Solid Redaction Modes](assets/showcase_modes.png)
-
-### Zero-Disturbance Workflow & Native System Tray
-![Tray Menu and Auto-Redaction Workflow](assets/showcase_tray_workflow.png)
+![Before and After Preview](assets/preview.png)
 
 ## Features
 - **Zero WebView / Ultra-Low Memory**:
